@@ -1,260 +1,183 @@
 "use client";
 
-import { useState, useEffect } from "react";
-import Link from "next/link";
-import { usePathname } from "next/navigation";
-import { 
-  LayoutDashboard, 
-  Users, 
-  Building2, 
-  PiggyBank, 
-  HandCoins, 
-  Settings, 
+import { Suspense } from "react";
+import { usePathname, useRouter, useSearchParams } from "next/navigation";
+import { signOut } from "next-auth/react";
+import {
+  LayoutDashboard,
+  Building2,
+  Users,
+  Wallet,
+  HandCoins,
+  FileBarChart,
+  Settings,
   LogOut,
   Bell,
-  FileText,
+  Landmark,
   ShieldCheck,
-  ChevronDown,
-  Circle
+  TrendingUp,
 } from "lucide-react";
-import { signOut, useSession } from "next-auth/react";
-import { getPendingDepositCount } from "@/lib/actions/deposit";
-import { clsx, type ClassValue } from "clsx";
-import { twMerge } from "tailwind-merge";
-
-function cn(...inputs: ClassValue[]) {
-  return twMerge(clsx(inputs));
-}
+import { useDepositsQuery } from "@/hooks/queries/useDashboardQueries";
 
 interface SidebarProps {
-  role: "DEVELOPER" | "ADMIN" | "USER";
+  user: {
+    id?: string;
+    name?: string | null;
+    email?: string | null;
+    role?: string;
+    organizationId?: string;
+    organizationName?: string;
+    isSecondaryAdmin?: boolean;
+  };
+  isOpen?: boolean;
+  onClose?: () => void;
 }
 
-export default function Sidebar({ role }: SidebarProps) {
+function SidebarNavList({
+  user,
+  onClose,
+}: {
+  user: SidebarProps["user"];
+  onClose?: () => void;
+}) {
+  const router = useRouter();
   const pathname = usePathname();
-  const { data: session } = useSession();
-  const [pendingCount, setPendingCount] = useState(0);
+  const searchParams = useSearchParams();
 
-  const organizationName = (session?.user as any)?.organizationName as string | undefined;
-  // DEVELOPER sees system name "Bachat"; ADMIN/USER see their org name
-  const brandName = role === "DEVELOPER" ? "Bachat" : (organizationName || "Bachat");
+  const isDev = user.role === "DEVELOPER";
+  const isAdmin = user.role === "ADMIN" || Boolean(user.isSecondaryAdmin);
+  const currentView = pathname === "/dashboard" ? searchParams.get("view") || "overview" : "";
 
-  useEffect(() => {
-    const fetchPending = async () => {
-      const orgId = (session?.user as any)?.organizationId;
-      if (orgId && role === "ADMIN") {
-        const res = await getPendingDepositCount(orgId);
-        if (res.success) setPendingCount(res.count);
-      }
-    };
-    fetchPending();
-    const interval = setInterval(fetchPending, 30000); // Check every 30s
-    return () => clearInterval(interval);
-  }, [session, role]);
+  const { data: depositsMeta } = useDepositsQuery(
+    { page: 1, limit: 1, status: "PENDING" },
+    isAdmin && Boolean(user.organizationId)
+  );
+  const pendingDeposits = depositsMeta?.pendingCount || 0;
 
-  const menuItems = [
+  const navItems = [
+    { id: "overview", name: "Overview", path: "/dashboard", icon: LayoutDashboard, show: true },
+    { id: "organizations", name: "Organizations", path: "/dashboard/organizations", icon: Building2, show: isDev },
+    { id: "users", name: "Members", path: "/dashboard/users", icon: Users, show: isDev || isAdmin },
     {
-      title: "Dashboard",
-      icon: LayoutDashboard,
-      href: "/dashboard",
-      roles: ["DEVELOPER", "ADMIN", "USER"],
+      id: "deposits",
+      name: "Deposits",
+      path: "/dashboard/deposits",
+      icon: Wallet,
+      show: isAdmin,
+      badge: pendingDeposits > 0 ? pendingDeposits : undefined,
     },
-    {
-      title: "Organizations",
-      icon: Building2,
-      href: "/dashboard/organizations",
-      roles: ["DEVELOPER"],
-    },
-    {
-      title: "Users",
-      icon: Users,
-      href: "/dashboard/users",
-      roles: ["DEVELOPER", "ADMIN"],
-    },
-    {
-      title: "Deposits",
-      icon: PiggyBank,
-      href: "/dashboard/deposits",
-      roles: ["ADMIN", "USER"],
-      subItems: [
-        { title: "Monthly Deposit", href: "/dashboard/deposits" },
-        { title: "Aggregation", href: "/dashboard/deposits/aggregation" },
-      ]
-    },
-    {
-      title: "Loans",
-      icon: HandCoins,
-      href: "/dashboard/loans",
-      roles: ["ADMIN", "USER"],
-    },
-    {
-      title: "Bank Ledger",
-      icon: ShieldCheck,
-      href: "/dashboard/bank-ledger",
-      roles: ["DEVELOPER", "ADMIN"],
-    },
-    {
-      title: "Reports",
-      icon: FileText,
-      href: "/dashboard/reports",
-      roles: ["DEVELOPER", "ADMIN"],
-    },
-    {
-      title: "Notifications",
-      icon: Bell,
-      href: "/dashboard/notifications",
-      roles: ["DEVELOPER", "ADMIN"],
-    },
-    {
-      title: "Settings",
-      icon: Settings,
-      href: "/dashboard/settings",
-      roles: ["DEVELOPER", "ADMIN", "USER"],
-    },
-    {
-      title: "Vault Sync",
-      icon: ShieldCheck,
-      href: "/dashboard/external-funds",
-      roles: ["ADMIN"],
-    },
-  ];
+    { id: "aggregations", name: "Aggregations", path: "/dashboard/deposits/aggregation", icon: TrendingUp, show: isAdmin },
+    { id: "loans", name: "Loans", path: "/dashboard/loans", icon: HandCoins, show: isAdmin },
+    { id: "bank-ledger", name: "Bank Ledger", path: "/dashboard/bank-ledger", icon: Landmark, show: isAdmin },
+    { id: "external-funds", name: "External Funds", path: "/dashboard/external-funds", icon: ShieldCheck, show: user.role === "ADMIN" },
+    { id: "reports", name: "Reports", path: "/dashboard/reports", icon: FileBarChart, show: isAdmin },
+    { id: "notifications", name: "Notifications", path: "/dashboard/notifications", icon: Bell, show: isDev || isAdmin },
+    { id: "settings", name: "Settings", path: "/dashboard/settings", icon: Settings, show: isDev || isAdmin },
+  ].filter((item) => item.show);
 
-  const filteredItems = menuItems.filter((item) => item.roles.includes(role));
-
-  const [openMenus, setOpenMenus] = useState<Record<string, boolean>>({});
-
-  useEffect(() => {
-    // Auto-open menu containing the active sub-item
-    const initialOpen: Record<string, boolean> = {};
-    filteredItems.forEach(item => {
-      if (item.subItems && item.subItems.some(sub => pathname === sub.href)) {
-        initialOpen[item.title] = true;
-      }
-    });
-    setOpenMenus(initialOpen);
-  }, [pathname]);
-
-  const toggleMenu = (title: string) => {
-    setOpenMenus(prev => ({
-      ...prev,
-      [title]: !prev[title]
-    }));
+  const navigate = (viewId: string) => {
+    // Switches client-side inside /dashboard with ZERO Next.js route compilation & ZERO RSC lag!
+    const target = viewId === "overview" ? "/dashboard" : `/dashboard?view=${viewId}`;
+    router.push(target, { scroll: false });
+    onClose?.();
   };
 
   return (
-    <div className="flex flex-col w-64 h-screen bg-slate-900 text-white border-r border-slate-800">
-      <div className="p-6">
-        <h1 className="text-2xl font-bold bg-gradient-to-r from-emerald-400 to-cyan-400 bg-clip-text text-transparent">
-          {brandName}
-        </h1>
-        <p className="text-xs text-slate-400 mt-1 uppercase tracking-widest font-semibold">
-          {role === "DEVELOPER" ? "System" : role} Portal
-        </p>
-      </div>
+    <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-1">
+      {navItems.map((item) => {
+        const isActive =
+          pathname === "/dashboard"
+            ? currentView === item.id
+            : pathname === item.path;
+        const Icon = item.icon;
 
-      <nav className="flex-1 px-4 space-y-1 mt-4">
-        {filteredItems.map((item) => {
-          const Icon = item.icon;
-          const hasSubItems = item.subItems && item.subItems.length > 0;
-          const isActive = pathname === item.href || (hasSubItems && item.subItems?.some(sub => pathname === sub.href));
-          
-          const isOpen = openMenus[item.title];
+        return (
+          <button
+            key={item.id}
+            type="button"
+            onClick={() => navigate(item.id)}
+            className={`w-full flex items-center justify-between gap-3 px-3 py-2.5 rounded-xl text-sm font-medium transition-colors cursor-pointer ${
+              isActive
+                ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300 font-semibold"
+                : "text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white"
+            }`}
+          >
+            <span className="flex items-center gap-3 min-w-0">
+              <Icon className="w-4 h-4 shrink-0" />
+              <span className="truncate">{item.name}</span>
+            </span>
+            {item.badge !== undefined && (
+              <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300 tabular-nums">
+                {item.badge}
+              </span>
+            )}
+          </button>
+        );
+      })}
+    </nav>
+  );
+}
 
-          if (hasSubItems) {
-            return (
-              <div key={item.title} className="space-y-1">
-                <button
-                  onClick={() => toggleMenu(item.title)}
-                  className={cn(
-                    "flex items-center justify-between w-full px-4 py-3 text-sm font-medium rounded-xl transition-all duration-200 group",
-                    isActive
-                      ? "bg-emerald-500/10 text-emerald-400 border border-emerald-500/20"
-                      : "text-slate-400 hover:bg-slate-800 hover:text-white"
-                  )}
-                >
-                  <div className="flex items-center">
-                    <Icon
-                      className={cn(
-                        "mr-3 h-5 w-5 transition-colors",
-                        isActive ? "text-emerald-400" : "text-slate-400 group-hover:text-white"
-                      )}
-                    />
-                    {item.title}
-                  </div>
-                  <ChevronDown className={cn(
-                    "h-4 w-4 transition-transform duration-200",
-                    isOpen ? "rotate-180" : ""
-                  )} />
-                </button>
-                
-                {isOpen && (
-                  <div className="ml-4 pl-4 border-l border-slate-800 space-y-1 mt-1">
-                    {item.subItems?.map((sub) => {
-                      const isSubActive = pathname === sub.href;
-                      return (
-                        <Link
-                          key={sub.href}
-                          href={sub.href}
-                          className={cn(
-                            "flex items-center px-4 py-2 text-xs font-medium rounded-lg transition-all duration-200",
-                            isSubActive
-                              ? "text-emerald-400 bg-emerald-500/5"
-                              : "text-slate-500 hover:text-slate-200 hover:bg-slate-800/50"
-                          )}
-                        >
-                          <Circle className={cn(
-                            "mr-2 h-1.5 w-1.5",
-                            isSubActive ? "fill-emerald-400" : "fill-slate-600"
-                          )} />
-                          <div className="flex-1 flex items-center justify-between">
-                            <span className="text-[11px] font-bold uppercase tracking-widest">{sub.title}</span>
-                            {sub.title === "Monthly Deposit" && role === "ADMIN" && pendingCount > 0 && (
-                              <span className="w-4 h-4 rounded-full bg-rose-500 text-[8px] font-black text-white flex items-center justify-center animate-pulse shadow-lg shadow-rose-500/20">
-                                {pendingCount}
-                              </span>
-                            )}
-                          </div>
-                        </Link>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-            );
-          }
+export default function Sidebar({ user, isOpen, onClose }: SidebarProps) {
+  const isDev = user.role === "DEVELOPER";
 
-          return (
-            <Link
-              key={item.href}
-              href={item.href}
-              className={cn(
-                "flex items-center px-4 py-3 text-sm font-medium rounded-xl transition-all duration-200 group",
-                isActive
-                  ? "bg-emerald-500/10 text-emerald-400 border border-emerald-500/20"
-                  : "text-slate-400 hover:bg-slate-800 hover:text-white"
-              )}
-            >
-              <Icon
-                className={cn(
-                  "mr-3 h-5 w-5 transition-colors",
-                  isActive ? "text-emerald-400" : "text-slate-400 group-hover:text-white"
-                )}
-              />
-              {item.title}
-            </Link>
-          );
-        })}
-      </nav>
+  return (
+    <>
+      {isOpen && (
+        <div
+          className="fixed inset-0 z-40 bg-slate-950/40 backdrop-blur-xs lg:hidden"
+          onClick={onClose}
+        />
+      )}
 
-      <div className="p-4 border-t border-slate-800 space-y-2">
-        <button
-          onClick={() => signOut()}
-          className="flex items-center w-full px-4 py-3 text-sm font-medium text-slate-400 rounded-xl hover:bg-red-500/10 hover:text-red-400 transition-all duration-200"
-        >
-          <LogOut className="mr-3 h-5 w-5" />
-          Sign Out
-        </button>
-      </div>
-    </div>
+      <aside
+        className={`no-print fixed lg:static inset-y-0 left-0 z-50 w-64 bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-slate-800 flex flex-col transition-transform duration-200 ${
+          isOpen ? "translate-x-0" : "-translate-x-full lg:translate-x-0"
+        }`}
+      >
+        {/* Brand */}
+        <div className="h-16 px-5 border-b border-slate-200 dark:border-slate-800 flex items-center gap-3 shrink-0">
+          <div className="w-9 h-9 rounded-xl bg-emerald-600 text-white flex items-center justify-center shadow-xs shrink-0">
+            <Landmark className="w-5 h-5" />
+          </div>
+          <div className="min-w-0">
+            <p className="text-sm font-extrabold tracking-tight text-slate-900 dark:text-white truncate">
+              Hamro <span className="text-emerald-600 dark:text-emerald-400">Bachat</span>
+            </p>
+            <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400 truncate">
+              {user.organizationName || (isDev ? "Platform Console" : "Cooperative")}
+            </p>
+          </div>
+        </div>
+
+        <Suspense fallback={<div className="flex-1 p-4" />}>
+          <SidebarNavList user={user} onClose={onClose} />
+        </Suspense>
+
+        {/* User Footer */}
+        <div className="p-3 border-t border-slate-200 dark:border-slate-800 shrink-0">
+          <div className="px-3 py-2 rounded-xl bg-slate-50 dark:bg-slate-800/60 mb-2">
+            <p className="text-xs font-semibold text-slate-900 dark:text-white truncate">
+              {user.name || "User"}
+            </p>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+              {user.role === "ADMIN"
+                ? "Primary Admin"
+                : user.isSecondaryAdmin
+                  ? "Secondary Admin"
+                  : user.role}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => signOut({ callbackUrl: "/login" })}
+            className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-xl text-xs font-semibold text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/10 transition-colors cursor-pointer"
+          >
+            <LogOut className="w-4 h-4" />
+            Sign Out
+          </button>
+        </div>
+      </aside>
+    </>
   );
 }

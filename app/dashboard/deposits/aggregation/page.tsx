@@ -1,465 +1,365 @@
 "use client";
 
-import { useState, useEffect, useCallback } from "react";
+import { useState } from "react";
 import { useSession } from "next-auth/react";
-import { motion, AnimatePresence } from "framer-motion";
-import Image from "next/image";
+import toast from "react-hot-toast";
 import {
-  PiggyBank,
-  Search,
-  Filter,
+  Plus,
   Download,
-  Calendar,
-  Loader2,
+  Edit3,
+  Trash2,
+  ArrowRightLeft,
+  Search,
   ChevronLeft,
   ChevronRight,
-  TrendingUp,
-  FileSpreadsheet,
-  AlertCircle,
-  FileText,
-  ChevronDown,
-  Building2,
-  MoreVertical,
-  CheckCircle2,
-  XCircle,
-  Clock,
-  Plus,
-  Trash2,
-  Edit3,
-  Calendar as CalendarIcon,
-  User as UserIcon
+  Loader2,
 } from "lucide-react";
-import * as XLSX from 'xlsx';
-import jsPDF from 'jspdf';
-import 'jspdf-autotable';
-import toast from "react-hot-toast";
 import PageHeader from "@/components/dashboard/PageHeader";
-import RevenueAggregationForm from "@/components/dashboard/RevenueAggregationForm";
-import TransferCreditModal from "@/components/dashboard/TransferCreditModal";
+import { NepaliMonthPicker } from "@/components/ui/NepaliMonthPicker";
+import { MemberSearchPicker } from "@/components/ui/MemberSearchPicker";
+import { AppModal } from "@/components/ui/Modal";
+import { ConfirmPasswordModal } from "@/components/ui/ConfirmPasswordModal";
+import { EmptyState, TableSkeleton, formatRs } from "@/components/ui/Primitives";
+import { formatNepaliDate, getCurrentNepaliDate } from "@/lib/domain/nepali-date";
 import {
-  getAggregations,
-  deleteAggregation
+  useAggregationsQuery,
+  useInvalidateFinance,
+  useOverviewQuery,
+  useUsersQuery,
+} from "@/hooks/queries/useDashboardQueries";
+import {
+  createAggregation,
+  deleteAggregation,
+  transferAggregationCredit,
+  updateAggregation,
 } from "@/lib/actions/aggregation";
-import { getAdminDepositStats } from "@/lib/actions/deposit";
-import { getCurrentNepaliDate, NEPALI_MONTHS, adToBs } from "@/lib/utils/nepali-date";
 
-export default function AggregationPage() {
+export default function AggregationsPage() {
   const { data: session } = useSession();
-  const currentUser = session?.user as any;
-  const isAdmin = currentUser?.role === "ADMIN";
-  const orgId = currentUser?.organizationId;
+  const user = session?.user as { role?: string; organizationId?: string } | undefined;
+  const isPrimaryAdmin = user?.role === "ADMIN";
+  const orgId = user?.organizationId || "";
 
-  // State
-  const [showAddForm, setShowAddForm] = useState(false);
-  const [deposits, setDeposits] = useState<any[]>([]);
-  const [stats, setStats] = useState<any>(null);
-  const [lifetimeStats, setLifetimeStats] = useState<any>(null);
-  const [loading, setLoading] = useState(true);
-  const [editingDeposit, setEditingDeposit] = useState<any>(null);
-  const [transferringAgg, setTransferringAgg] = useState<any>(null);
-
-  // Filters
+  const todayBs = getCurrentNepaliDate();
+  const [month, setMonth] = useState("all");
+  const [year, setYear] = useState(todayBs.year || 2083);
   const [search, setSearch] = useState("");
-  const [filterMonth, setFilterMonth] = useState<number | "all">("all");
-  const [filterYear, setFilterYear] = useState(getCurrentNepaliDate().year);
-  const [showMonthDropdown, setShowMonthDropdown] = useState(false);
-  const [showYearDropdown, setShowYearDropdown] = useState(false);
-
-  // Pagination
   const [page, setPage] = useState(1);
-  const [totalPages, setTotalPages] = useState(1);
-  const [totalRecords, setTotalRecords] = useState(0);
 
-  const loadData = useCallback(async () => {
-    if (!orgId) return;
-    setLoading(true);
-    const queryMonth = filterMonth === "all" ? "all" : `${NEPALI_MONTHS[filterMonth - 1]} ${filterYear}`;
-    const [depRes, statsRes, lifetimeRes] = await Promise.all([
-      getAggregations({
+  const monthStr = month === "all" ? "all" : `${month} ${year}`;
+  const { data, isLoading } = useAggregationsQuery({
+    month: monthStr,
+    search: search.trim() || undefined,
+    page,
+    limit: 15,
+  });
+  const { data: overviewData } = useOverviewQuery("all");
+  const { data: members = [] } = useUsersQuery(orgId, Boolean(orgId));
+  const invalidateFinance = useInvalidateFinance();
+
+  const items = data?.data || [];
+  const pagination = data?.pagination;
+  const baseline = overviewData?.baseline;
+
+  // Create / Edit modal
+  const [formOpen, setFormOpen] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [type, setType] = useState<"NAV" | "MISCELLANEOUS" | "ADVANCE">("NAV");
+  const [memberId, setMemberId] = useState("");
+  const [amount, setAmount] = useState("");
+  const [entryMonth, setEntryMonth] = useState(todayBs.monthName || "Baisakh");
+  const [entryYear, setEntryYear] = useState(todayBs.year || 2083);
+  const [remarks, setRemarks] = useState("");
+  const [saving, setSaving] = useState(false);
+
+  // Transfer modal
+  const [transferTarget, setTransferTarget] = useState<any | null>(null);
+  const [destMemberId, setDestMemberId] = useState("");
+  const [transferAmount, setTransferAmount] = useState("");
+  const [transferring, setTransferring] = useState(false);
+
+  // Delete confirm
+  const [deleteId, setDeleteId] = useState<string | null>(null);
+
+  const openCreate = () => {
+    setEditingId(null);
+    setType("NAV");
+    setMemberId("");
+    setAmount("");
+    setEntryMonth(todayBs.monthName || "Baisakh");
+    setEntryYear(todayBs.year || 2083);
+    setRemarks("");
+    setFormOpen(true);
+  };
+
+  const openEdit = (row: any) => {
+    setEditingId(row._id);
+    setType(row.type);
+    // FIXED: Safely unwrap populated memberId._id!
+    setMemberId(typeof row.memberId === "object" ? row.memberId?._id || "" : row.memberId || "");
+    setAmount(String(row.amount || ""));
+    const [mName, yStr] = String(row.month || "").split(" ");
+    setEntryMonth(mName || todayBs.monthName || "Baisakh");
+    setEntryYear(Number(yStr) || todayBs.year || 2083);
+    setRemarks(row.remarks || "");
+    setFormOpen(true);
+  };
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const num = Number(amount);
+    if (!Number.isFinite(num) || num <= 0) {
+      toast.error("Enter a valid amount greater than zero.");
+      return;
+    }
+    if (type === "ADVANCE" && !memberId) {
+      toast.error("Select a member for ADVANCE credit.");
+      return;
+    }
+
+    setSaving(true);
+    try {
+      const payload = {
         organizationId: orgId,
-        page,
-        limit: 15,
-        search,
-        month: queryMonth
-      }),
-      isAdmin ? getAdminDepositStats(orgId, queryMonth) : Promise.resolve({ success: false }),
-      isAdmin ? getAdminDepositStats(orgId, "all") : Promise.resolve({ success: false })
-    ]);
+        type,
+        memberId: type === "ADVANCE" ? memberId : undefined,
+        amount: num,
+        month: `${entryMonth} ${entryYear}`,
+        remarks,
+      };
 
-    if (depRes.success) {
-      setDeposits(depRes.data as any);
-      setTotalPages(depRes.pagination?.pages || 1);
-      setTotalRecords(depRes.pagination?.total || 0);
-    }
-    if (statsRes && statsRes.success) {
-      setStats((statsRes as any).data);
-    }
-    if (lifetimeRes && lifetimeRes.success) {
-      setLifetimeStats((lifetimeRes as any).data);
-    }
-    setLoading(false);
-  }, [orgId, page, filterMonth, filterYear, search, isAdmin]);
+      const res = editingId
+        ? await updateAggregation(editingId, payload)
+        : await createAggregation(payload);
 
-  useEffect(() => {
-    loadData();
-  }, [loadData]);
+      if (!res.success) {
+        toast.error(res.error || "Save failed");
+        return;
+      }
+      toast.success(editingId ? "Aggregation updated." : "Aggregation recorded.");
+      setFormOpen(false);
+      invalidateFinance();
+    } finally {
+      setSaving(false);
+    }
+  };
 
-  const exportToExcel = () => {
-    const data = deposits.map(d => ({
-      Date: new Date(d.depositDate).toLocaleDateString(),
-      Month: d.month,
-      Type: d.depositType,
-      Amount: d.amount,
-      Member: d.userId?.name || 'N/A',
-      Status: d.status,
-      Remarks: d.remarks || '-'
+  const handleTransfer = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!transferTarget || !destMemberId) {
+      toast.error("Select destination member.");
+      return;
+    }
+    setTransferring(true);
+    try {
+      const res = await transferAggregationCredit({
+        aggregationId: transferTarget._id,
+        targetMemberId: destMemberId,
+        amount: Number(transferAmount) || 0,
+      });
+      if (!res.success) {
+        toast.error(res.error || "Transfer failed");
+        return;
+      }
+      toast.success("Advance credit transferred.");
+      setTransferTarget(null);
+      setDestMemberId("");
+      setTransferAmount("");
+      invalidateFinance();
+    } finally {
+      setTransferring(false);
+    }
+  };
+
+  // FIXED: Uses real Aggregation field names (date, type, memberId?.name) + dynamic xlsx import!
+  const handleExportExcel = async () => {
+    const XLSX = await import("xlsx");
+    const rows = items.map((item: any) => ({
+      Date: formatNepaliDate(item.date),
+      Month: item.month,
+      Type: item.type,
+      Member: item.memberId?.name || "Institutional",
+      "Account #": item.memberId?.accountNumber || "—",
+      Amount: item.amount || 0,
+      Remarks: item.remarks || "",
     }));
-    const ws = XLSX.utils.json_to_sheet(data);
+    const ws = XLSX.utils.json_to_sheet(rows);
     const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, "Aggregation");
-    const monthStr = filterMonth === "all" ? "All_Months" : NEPALI_MONTHS[(filterMonth as number) - 1];
-    XLSX.writeFile(wb, `Aggregation_Report_${monthStr}_${filterYear}.xlsx`);
+    XLSX.utils.book_append_sheet(wb, ws, "Aggregations");
+    XLSX.writeFile(wb, `aggregations-${monthStr.replace(/\s+/g, "-")}.xlsx`);
+    toast.success("Excel exported.");
   };
 
   return (
-    <div className="space-y-8 animate-in fade-in slide-in-from-bottom-4 duration-700">
+    <div className="space-y-6">
       <PageHeader
-        title="Revenue Aggregation"
-        description="NAV Collections & Miscellaneous Deposits"
-        actions={(
-          <div className="flex gap-3">
+        title="Revenue Aggregations"
+        description="Record NAV contributions, miscellaneous institutional revenue, and direct member advance credits."
+        actions={
+          <div className="flex flex-wrap items-center gap-2">
+            <NepaliMonthPicker
+              month={month}
+              year={year}
+              allowAll
+              baselineMonth={baseline?.month}
+              baselineYear={baseline?.year}
+              onChange={(m, y) => {
+                setMonth(m);
+                setYear(y);
+                setPage(1);
+              }}
+            />
             <button
-              onClick={exportToExcel}
-              className="flex items-center gap-2 px-6 py-3 bg-white/[0.02] border border-white/5 hover:border-emerald-500/30 rounded-2xl text-[10px] font-black text-slate-400 hover:text-emerald-400 transition-all uppercase tracking-widest"
+              type="button"
+              onClick={handleExportExcel}
+              disabled={items.length === 0}
+              className="h-9 px-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
             >
-              <FileSpreadsheet className="w-4 h-4" />
-              Export Data
+              <Download className="w-4 h-4" />
+              Export
             </button>
-            {isAdmin && (
-              <button
-                onClick={() => setShowAddForm(true)}
-                className="flex items-center gap-2 px-6 py-3 bg-emerald-600 hover:bg-emerald-500 rounded-2xl text-[10px] font-black text-white transition-all shadow-lg shadow-emerald-600/20 uppercase tracking-widest"
-              >
-                <Plus className="w-4 h-4" />
-                New Aggregation
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={openCreate}
+              className="h-9 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <Plus className="w-4 h-4" />
+              Add Entry
+            </button>
           </div>
-        )}
+        }
       />
 
-      {/* Aggregate Stats Cards */}
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-        {[
-          { label: "NAV Position", val: stats?.navCollection || 0, lifetime: lifetimeStats?.navCollection || 0, color: "text-emerald-400", icon: Building2 },
-          { label: "Misc Revenue", val: stats?.miscellaneous || 0, lifetime: lifetimeStats?.miscellaneous || 0, color: "text-blue-400", icon: TrendingUp },
-          { label: "Total Assets", val: (stats?.navCollection || 0) + (stats?.miscellaneous || 0), lifetime: (lifetimeStats?.navCollection || 0) + (lifetimeStats?.miscellaneous || 0), color: "text-white", icon: PiggyBank },
-        ].map((s, i) => {
-          const Icon = s.icon;
-          return (
-            <div key={i} className="bg-slate-900/50 border border-slate-800 rounded-[32px] p-6 backdrop-blur-xl">
-              <div className="flex justify-between items-start">
-                <div>
-                  <p className="text-[9px] font-black text-slate-500 uppercase tracking-widest mb-1">{s.label}</p>
-                  <div className="flex flex-col">
-                    <h4 className={`text-2xl font-black ${s.color} tracking-tighter`}>Rs. {s.val.toLocaleString('en-IN')}</h4>
-                    <p className="text-[10px] font-bold text-slate-600 uppercase tracking-widest mt-1">
-                      Lifetime: <span className="text-slate-400">Rs. {s.lifetime.toLocaleString('en-IN')}</span>
-                    </p>
-                  </div>
-                </div>
-                <div className="p-2 bg-white/5 rounded-xl">
-                  <Icon className={`w-4 h-4 ${s.color}`} />
-                </div>
-              </div>
-            </div>
-          );
-        })}
+      <div className="relative w-full md:w-80">
+        <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+        <input
+          type="text"
+          value={search}
+          onChange={(e) => {
+            setSearch(e.target.value);
+            setPage(1);
+          }}
+          placeholder="Search remarks..."
+          className="w-full h-9 pl-9 pr-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm focus:outline-none focus:ring-2 focus:ring-emerald-500/40"
+        />
       </div>
 
-      {/* Filter Toolbar */}
-      <div className="bg-slate-900/50 border border-slate-800 rounded-[32px] p-4 flex flex-wrap items-center justify-between gap-4">
-        <div className="flex items-center gap-4 flex-1 min-w-[300px]">
-          <div className="relative flex-1 max-w-md">
-            <Search className="absolute left-4 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-600" />
-            <input
-              type="text"
-              placeholder="Search aggregation records..."
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              className="w-full bg-slate-950 border border-slate-800 rounded-2xl pl-12 pr-6 py-3 text-xs font-bold text-white outline-none focus:border-emerald-500/50 transition-all"
-            />
-          </div>
-
-          {/* All Transactions Button */}
-          <button
-            onClick={() => { setFilterMonth("all"); setPage(1); }}
-            className={`px-6 py-2 text-[10px] font-black uppercase tracking-widest rounded-2xl border transition-all ${filterMonth === "all"
-              ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-400 shadow-lg shadow-emerald-500/5"
-              : "bg-slate-950 border-slate-800 text-slate-500 hover:text-white hover:bg-white/5"
-              }`}
-          >
-            All Transactions
-          </button>
-
-          <div className="w-px h-6 bg-slate-800 mx-2" />
-
-          {/* Month Selector */}
-          <div className="flex items-center gap-1 bg-slate-950 border border-slate-800 rounded-2xl p-1 shadow-inner relative z-30">
-            <button
-              onClick={() => {
-                const currentMonth = filterMonth === "all" ? getCurrentNepaliDate().month : filterMonth;
-                if (currentMonth === 1) {
-                  setFilterMonth(12);
-                  setFilterYear(prev => prev - 1);
-                } else {
-                  setFilterMonth(currentMonth - 1);
-                }
-                setPage(1);
-              }}
-              className="p-2 text-slate-500 hover:text-white rounded-xl hover:bg-white/5 transition-all"
-            >
-              <ChevronLeft className="w-3 h-3" />
-            </button>
-
-            <div className="relative">
-              <button
-                onClick={() => { setShowMonthDropdown(!showMonthDropdown); setShowYearDropdown(false); }}
-                className={`px-4 py-2 text-[10px] font-black uppercase tracking-widest flex items-center gap-2 hover:bg-white/5 rounded-xl transition-all ${filterMonth !== "all" ? "text-emerald-400" : "text-slate-600"}`}
-              >
-                {filterMonth === "all" ? "Select Month" : NEPALI_MONTHS[filterMonth - 1]}
-                <ChevronDown className={`w-3 h-3 transition-transform ${showMonthDropdown ? 'rotate-180' : ''}`} />
-              </button>
-              <AnimatePresence>
-                {showMonthDropdown && (
-                  <motion.div initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: 10 }} className="absolute top-full left-0 mt-2 w-40 bg-slate-900 border border-slate-800 rounded-2xl shadow-2xl p-2 grid grid-cols-1 gap-1 max-h-64 overflow-y-auto custom-scrollbar">
-                    {NEPALI_MONTHS.map((m, i) => (
-                      <button
-                        key={m}
-                        onClick={() => { setFilterMonth(i + 1); setShowMonthDropdown(false); setPage(1); }}
-                        className={`text-[9px] font-black uppercase p-2 rounded-lg text-left ${filterMonth === i + 1 ? 'bg-emerald-500/10 text-emerald-400' : 'text-slate-500 hover:bg-white/5 hover:text-white'}`}
-                      >
-                        {m}
-                      </button>
-                    ))}
-                  </motion.div>
-                )}
-              </AnimatePresence>
-            </div>
-
-            <button
-              onClick={() => {
-                const currentMonth = filterMonth === "all" ? getCurrentNepaliDate().month : filterMonth;
-                if (currentMonth === 12) {
-                  setFilterMonth(1);
-                  setFilterYear(prev => prev + 1);
-                } else {
-                  setFilterMonth(currentMonth + 1);
-                }
-                setPage(1);
-              }}
-              className="p-2 text-slate-500 hover:text-white rounded-xl hover:bg-white/5 transition-all"
-            >
-              <ChevronRight className="w-3 h-3" />
-            </button>
-
-            <div className="w-px h-4 bg-slate-800 mx-1" />
-
-            <button
-              onClick={() => { setFilterYear(prev => prev - 1); setPage(1); }}
-              className="p-2 text-slate-500 hover:text-white rounded-xl hover:bg-white/5 transition-all"
-            >
-              <ChevronLeft className="w-3 h-3" />
-            </button>
-
-            <div className="relative">
-              <button
-                onClick={() => { setShowYearDropdown(!showYearDropdown); setShowMonthDropdown(false); }}
-                className={`px-4 py-2 text-[10px] font-black uppercase tracking-widest flex items-center gap-2 hover:bg-white/5 rounded-xl transition-all ${filterMonth !== "all" ? "text-blue-400" : "text-slate-600"}`}
-              >
-                {filterYear}
-                <ChevronDown className={`w-3 h-3 transition-transform ${showYearDropdown ? 'rotate-180' : ''}`} />
-              </button>
-              <AnimatePresence>
-                {showYearDropdown && (
-                  <motion.div initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: 10 }} className="absolute top-full left-0 mt-2 w-32 bg-slate-900 border border-slate-800 rounded-2xl shadow-2xl p-2 flex flex-col gap-1 max-h-60 overflow-y-auto custom-scrollbar">
-                    {[2080, 2081, 2082, 2083, 2084, 2085].map(y => (
-                      <button
-                        key={y}
-                        onClick={() => { setFilterYear(y); setShowYearDropdown(false); setPage(1); }}
-                        className={`text-[9px] font-black uppercase p-2 rounded-lg text-left ${filterYear === y ? 'bg-blue-500/10 text-blue-400' : 'text-slate-500 hover:bg-white/5 hover:text-white'}`}
-                      >
-                        {y}
-                      </button>
-                    ))}
-                  </motion.div>
-                )}
-              </AnimatePresence>
-            </div>
-
-            <button
-              onClick={() => { setFilterYear(prev => prev + 1); setPage(1); }}
-              className="p-2 text-slate-500 hover:text-white rounded-xl hover:bg-white/5 transition-all"
-            >
-              <ChevronRight className="w-3 h-3" />
-            </button>
-          </div>
-        </div>
-      </div>
-
-      {/* Main Aggregation Ledger */}
-      <div className="bg-slate-900/50 border border-slate-800 rounded-[40px] overflow-hidden">
-        <div className="overflow-x-auto">
-          <table className="w-full text-left">
-            <thead>
-              <tr className="border-b border-slate-800/50 bg-slate-900/30">
-                <th className="py-5 px-8 text-[10px] font-black text-slate-500 uppercase tracking-[0.2em]">Asset Type</th>
-                <th className="py-5 px-8 text-[10px] font-black text-slate-500 uppercase tracking-[0.2em]">Txn Date (AD/BS)</th>
-                <th className="py-5 px-8 text-[10px] font-black text-slate-500 uppercase tracking-[0.2em]">Target Month</th>
-                <th className="py-5 px-8 text-right text-[10px] font-black text-slate-500 uppercase tracking-[0.2em]">Amount</th>
-                <th className="py-5 px-8 text-[10px] font-black text-slate-500 uppercase tracking-[0.2em]">Audit Remarks</th>
-                <th className="py-5 px-8 text-center text-[10px] font-black text-slate-500 uppercase tracking-[0.2em]">Actions</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-800/30">
-              {loading ? (
-                <tr>
-                  <td colSpan={6} className="py-20">
-                    <div className="flex flex-col items-center justify-center gap-4">
-                      <Loader2 className="w-10 h-10 animate-spin text-emerald-500/20" />
-                      <p className="text-[10px] font-black text-slate-600 uppercase tracking-widest">Scanning Ledger...</p>
-                    </div>
-                  </td>
+      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xs overflow-hidden">
+        {isLoading ? (
+          <TableSkeleton rows={5} />
+        ) : items.length === 0 ? (
+          <EmptyState
+            title="No aggregation entries found"
+            description="Record NAV capital inflows, miscellaneous income, or advance member credits."
+          />
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse">
+              <thead>
+                <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                  <th className="px-5 py-3">Date / Month</th>
+                  <th className="px-5 py-3">Category</th>
+                  <th className="px-5 py-3">Member / Source</th>
+                  <th className="px-5 py-3 text-right">Amount</th>
+                  <th className="px-5 py-3">Remarks</th>
+                  <th className="px-5 py-3 text-right">Actions</th>
                 </tr>
-              ) : deposits.length > 0 ? (
-                deposits.map((d) => (
-                  <tr key={d._id} className="group hover:bg-white/[0.02] transition-colors">
-                    <td className="py-6 px-8">
-                      <div className="flex flex-col gap-1">
-                        <div className="flex items-center gap-3">
-                          <div className={`w-2 h-2 rounded-full ${d.type === 'NAV' ? 'bg-emerald-500' :
-                              d.type === 'ADVANCE' ? 'bg-indigo-500' :
-                                'bg-blue-500'
-                            }`} />
-                          <span className="text-[11px] font-black text-white uppercase tracking-wider">{d.type}</span>
-                        </div>
-                        {d.type === 'ADVANCE' && d.memberId && (
-                          <div className="flex items-center gap-2 mt-1.5 pl-5">
-                            <div className="w-5 h-5 rounded-full bg-white/5 border border-white/10 flex items-center justify-center overflow-hidden shrink-0 relative">
-                              {d.memberId.profileImage ? (
-                                <Image
-                                  src={d.memberId.profileImage}
-                                  alt={d.memberId.name}
-                                  fill
-                                  sizes="20px"
-                                  className="object-cover"
-                                />
-                              ) : (
-                                <UserIcon className="w-2.5 h-2.5 text-slate-500" />
-                              )}
-                            </div>
-                            <span className="text-[9px] font-bold text-slate-500 uppercase tracking-tight">
-                              For: {d.memberId.name || "Unknown"} ({d.memberId.accountNumber || "—"})
-                            </span>
-                          </div>
-                        )}
-                      </div>
+              </thead>
+              <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-sm">
+                {items.map((row: any) => (
+                  <tr
+                    key={row._id}
+                    className="hover:bg-slate-50/80 dark:hover:bg-slate-800/40 transition-colors"
+                  >
+                    <td className="px-5 py-3.5">
+                      <p className="font-medium text-slate-900 dark:text-white">{row.month}</p>
+                      <p className="text-xs text-slate-500">{formatNepaliDate(row.date)}</p>
                     </td>
-                    <td className="py-6 px-8">
-                      <div className="flex flex-col gap-1">
-                        <span className="text-[10px] font-bold text-slate-400 uppercase tracking-tight">{new Date(d.date).toLocaleDateString()}</span>
-                        <span className="text-[9px] font-black text-blue-500 uppercase tracking-widest">
-                          {adToBs(new Date(d.date)).year}-{adToBs(new Date(d.date)).month}-{adToBs(new Date(d.date)).day}
-                        </span>
-                      </div>
-                    </td>
-                    <td className="py-6 px-8">
-                      <div className="flex items-center gap-2">
-                        <CalendarIcon className="w-3 h-3 text-emerald-500" />
-                        <span className="text-[11px] font-black text-white uppercase tracking-widest">{d.month}</span>
-                      </div>
-                    </td>
-                    <td className="py-6 px-8 text-right">
-                      <span className={`text-[13px] font-black ${d.type === 'NAV' ? 'text-emerald-400' :
-                          d.type === 'ADVANCE' ? 'text-indigo-400' :
-                            'text-blue-400'
-                        } tracking-tight`}>
-                        Rs. {d.amount.toLocaleString('en-IN')}
+                    <td className="px-5 py-3.5">
+                      <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-indigo-50 text-indigo-700 dark:bg-indigo-500/15 dark:text-indigo-300">
+                        {row.type}
                       </span>
                     </td>
-                    <td className="py-6 px-8">
-                      <p className="text-[10px] font-medium text-slate-400 italic max-w-xs truncate">{d.remarks || "Institutional flow record"}</p>
+                    <td className="px-5 py-3.5">
+                      {row.memberId ? (
+                        <div>
+                          <p className="font-semibold text-slate-900 dark:text-white">
+                            {row.memberId.name}
+                          </p>
+                          <p className="text-xs text-slate-500">#{row.memberId.accountNumber}</p>
+                        </div>
+                      ) : (
+                        <span className="text-slate-500">Institutional</span>
+                      )}
                     </td>
-                    <td className="py-6 px-8 text-center">
-                      <div className="flex items-center justify-center gap-3">
-                        {isAdmin && d.type === 'ADVANCE' && d.memberId && (d.memberId.advanceBalance || 0) > 0 && (
+                    <td className="px-5 py-3.5 text-right tabular-nums font-bold text-emerald-700 dark:text-emerald-400">
+                      {formatRs(row.amount)}
+                    </td>
+                    <td className="px-5 py-3.5 text-xs text-slate-600 dark:text-slate-400 max-w-xs truncate">
+                      {row.remarks || "—"}
+                    </td>
+                    <td className="px-5 py-3.5 text-right">
+                      <div className="inline-flex items-center gap-1">
+                        {row.type === "ADVANCE" && row.memberId && (
                           <button
-                            onClick={() => setTransferringAgg(d)}
-                            className="px-3 py-1.5 bg-indigo-500/10 text-indigo-400 border border-indigo-500/20 rounded-lg hover:bg-indigo-600 hover:text-white transition-all shadow-lg text-[10px] font-black uppercase tracking-wider active:scale-90"
+                            type="button"
+                            onClick={() => {
+                              setTransferTarget(row);
+                              setTransferAmount(String(row.amount));
+                              setDestMemberId("");
+                            }}
                             title="Transfer Credit"
+                            className="p-1.5 rounded-lg text-indigo-600 hover:bg-indigo-50 dark:hover:bg-indigo-500/15 cursor-pointer"
                           >
-                            Transfer Credit
+                            <ArrowRightLeft className="w-4 h-4" />
                           </button>
                         )}
                         <button
-                          onClick={() => { setEditingDeposit(d); setShowAddForm(true); }}
-                          className="w-8 h-8 flex items-center justify-center bg-blue-500/10 text-blue-500 rounded-lg hover:bg-blue-500 hover:text-white transition-all shadow-lg shadow-blue-500/5 active:scale-90"
+                          type="button"
+                          onClick={() => openEdit(row)}
+                          title="Edit Entry"
+                          className="p-1.5 rounded-lg text-slate-500 hover:text-emerald-600 hover:bg-emerald-50 dark:hover:bg-emerald-500/15 cursor-pointer"
                         >
-                          <Edit3 className="w-3.5 h-3.5" />
+                          <Edit3 className="w-4 h-4" />
                         </button>
-                        <button
-                          onClick={async () => {
-                            if (confirm('Permanently purge this institutional aggregation record?')) {
-                              const res = await deleteAggregation(d._id);
-                              if (res.success) {
-                                toast.success('Purged successfully');
-                                loadData();
-                              } else {
-                                toast.error(res.error);
-                              }
-                            }
-                          }}
-                          className="w-8 h-8 flex items-center justify-center bg-rose-500/10 text-rose-500 rounded-lg hover:bg-rose-500 hover:text-white transition-all shadow-lg shadow-rose-500/5 active:scale-90"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+                        {isPrimaryAdmin && (
+                          <button
+                            type="button"
+                            onClick={() => setDeleteId(row._id)}
+                            title="Delete Entry"
+                            className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-500/15 cursor-pointer"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        )}
                       </div>
                     </td>
                   </tr>
-                ))
-              ) : (
-                <tr>
-                  <td colSpan={6} className="py-20">
-                    <div className="flex flex-col items-center justify-center gap-4">
-                      <AlertCircle className="w-10 h-10 text-slate-800" />
-                      <p className="text-[10px] font-black text-slate-600 uppercase tracking-widest">No aggregated revenue found for this period</p>
-                    </div>
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
 
-        {/* Pagination */}
-        {totalPages > 1 && (
-          <div className="bg-slate-950/40 px-8 py-4 border-t border-slate-800/50 flex items-center justify-between">
-            <p className="text-[9px] font-black text-slate-500 uppercase tracking-widest">Showing {deposits.length} of {totalRecords} Records</p>
-            <div className="flex gap-2">
+        {pagination && pagination.pages > 1 && (
+          <div className="px-4 py-3 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between text-xs text-slate-500">
+            <span>
+              Page {pagination.currentPage} of {pagination.pages}
+            </span>
+            <div className="flex gap-1.5">
               <button
-                disabled={page === 1}
-                onClick={() => setPage(page - 1)}
-                className="w-8 h-8 rounded-lg bg-slate-900 border border-slate-800 flex items-center justify-center text-slate-400 hover:text-white disabled:opacity-20 transition-all"
+                type="button"
+                disabled={page <= 1}
+                onClick={() => setPage((p) => p - 1)}
+                className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 disabled:opacity-40 cursor-pointer"
               >
                 <ChevronLeft className="w-4 h-4" />
               </button>
-              <div className="flex items-center px-4 bg-slate-900 border border-slate-800 rounded-lg text-[10px] font-black text-emerald-400">
-                {page} / {totalPages}
-              </div>
               <button
-                disabled={page === totalPages}
-                onClick={() => setPage(page + 1)}
-                className="w-8 h-8 rounded-lg bg-slate-900 border border-slate-800 flex items-center justify-center text-slate-400 hover:text-white disabled:opacity-20 transition-all"
+                type="button"
+                disabled={page >= pagination.pages}
+                onClick={() => setPage((p) => p + 1)}
+                className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 disabled:opacity-40 cursor-pointer"
               >
                 <ChevronRight className="w-4 h-4" />
               </button>
@@ -468,39 +368,174 @@ export default function AggregationPage() {
         )}
       </div>
 
-      <AnimatePresence>
-        {showAddForm && (
-          <RevenueAggregationForm
-            orgId={orgId}
-            onClose={() => { setShowAddForm(false); setEditingDeposit(null); }}
-            onSuccess={() => {
-              setShowAddForm(false);
-              setEditingDeposit(null);
-              loadData();
-            }}
-            initialData={editingDeposit}
-            orgConfig={{
-              financials: stats?.financials,
-              config: stats?.config
-            }}
-          />
-        )}
-      </AnimatePresence>
+      {/* Add / Edit Modal */}
+      <AppModal
+        open={formOpen}
+        onClose={() => setFormOpen(false)}
+        title={editingId ? "Edit Aggregation Entry" : "New Aggregation Entry"}
+      >
+        <form onSubmit={handleSave} className="space-y-4">
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Category
+              </label>
+              <select
+                value={type}
+                onChange={(e) => setType(e.target.value as typeof type)}
+                className="w-full px-3 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
+              >
+                <option value="NAV">NAV / Capital</option>
+                <option value="MISCELLANEOUS">Miscellaneous</option>
+                <option value="ADVANCE">Member Advance Credit</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Amount (Rs.)
+              </label>
+              <input
+                type="number"
+                min="1"
+                step="any"
+                required
+                value={amount}
+                onChange={(e) => setAmount(e.target.value)}
+                className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm tabular-nums"
+              />
+            </div>
+          </div>
 
-      <AnimatePresence>
-        {transferringAgg && (
-          <TransferCreditModal
-            aggregation={transferringAgg}
-            adminId={currentUser?.id}
-            orgId={orgId}
-            onClose={() => setTransferringAgg(null)}
-            onSuccess={() => {
-              setTransferringAgg(null);
-              loadData();
-            }}
-          />
-        )}
-      </AnimatePresence>
+          {type === "ADVANCE" && (
+            <div>
+              <label className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">
+                Member
+              </label>
+              <MemberSearchPicker
+                members={members}
+                selectedId={memberId}
+                onSelect={(m) => setMemberId(m?._id || "")}
+              />
+            </div>
+          )}
+
+          <div>
+            <label className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">
+              Target BS Month
+            </label>
+            <NepaliMonthPicker
+              month={entryMonth}
+              year={entryYear}
+              baselineMonth={baseline?.month}
+              baselineYear={baseline?.year}
+              onChange={(m, y) => {
+                setEntryMonth(m);
+                setEntryYear(y);
+              }}
+            />
+          </div>
+
+          <div>
+            <label className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">
+              Remarks
+            </label>
+            <input
+              type="text"
+              value={remarks}
+              onChange={(e) => setRemarks(e.target.value)}
+              className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
+            />
+          </div>
+
+          <div className="flex justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onClick={() => setFormOpen(false)}
+              className="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-sm font-medium cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={saving}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold cursor-pointer disabled:opacity-50"
+            >
+              {saving && <Loader2 className="w-4 h-4 animate-spin" />}
+              {editingId ? "Update Entry" : "Save Entry"}
+            </button>
+          </div>
+        </form>
+      </AppModal>
+
+      {/* Transfer Credit Modal */}
+      <AppModal
+        open={Boolean(transferTarget)}
+        onClose={() => setTransferTarget(null)}
+        title="Transfer Advance Credit"
+        subtitle={`From ${transferTarget?.memberId?.name || "Member"} (Max: ${formatRs(transferTarget?.amount)})`}
+      >
+        <form onSubmit={handleTransfer} className="space-y-4">
+          <div>
+            <label className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">
+              Destination Member
+            </label>
+            <MemberSearchPicker
+              members={members.filter((m: any) => m._id !== transferTarget?.memberId?._id)}
+              selectedId={destMemberId}
+              onSelect={(m) => setDestMemberId(m?._id || "")}
+            />
+          </div>
+          <div>
+            <label className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">
+              Amount to Transfer (Rs.)
+            </label>
+            <input
+              type="number"
+              min="1"
+              max={transferTarget?.amount || 0}
+              required
+              value={transferAmount}
+              onChange={(e) => setTransferAmount(e.target.value)}
+              className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm tabular-nums"
+            />
+          </div>
+          <div className="flex justify-end gap-2 pt-2">
+            <button
+              type="button"
+              onClick={() => setTransferTarget(null)}
+              className="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-sm font-medium cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={transferring}
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold cursor-pointer disabled:opacity-50"
+            >
+              {transferring && <Loader2 className="w-4 h-4 animate-spin" />}
+              Transfer Credit
+            </button>
+          </div>
+        </form>
+      </AppModal>
+
+      <ConfirmPasswordModal
+        open={Boolean(deleteId)}
+        onClose={() => setDeleteId(null)}
+        onConfirmed={async () => {
+          if (!deleteId) return;
+          const res = await deleteAggregation(deleteId);
+          if (!res.success) {
+            toast.error(res.error || "Delete failed");
+            return;
+          }
+          toast.success("Aggregation deleted and balances synced.");
+          invalidateFinance();
+        }}
+        title="Delete Aggregation Entry"
+        description="Deleting an ADVANCE aggregation will reverse the member's credit wallet and recalculate the Bank Ledger."
+        confirmLabel="Verify & Delete"
+      />
     </div>
   );
 }

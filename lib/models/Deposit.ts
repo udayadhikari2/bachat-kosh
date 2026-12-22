@@ -3,7 +3,13 @@ import mongoose, { Schema, Document } from "mongoose";
 export interface IDeposit extends Document {
   userId: mongoose.Types.ObjectId;
   organizationId: mongoose.Types.ObjectId;
-  depositType: "MONTHLY" | "SERVICE_CHARGE" | "LOAN_INTEREST" | "ADVANCE" | "NAV" | "MISCELLANEOUS";
+  depositType:
+    | "MONTHLY"
+    | "SERVICE_CHARGE"
+    | "LOAN_INTEREST"
+    | "ADVANCE"
+    | "NAV"
+    | "MISCELLANEOUS";
   amount: number;
   advancedPayment: number;
   creditUsed: number;
@@ -31,12 +37,12 @@ const DepositSchema: Schema = new Schema(
     depositType: {
       type: String,
       enum: ["MONTHLY", "SERVICE_CHARGE", "LOAN_INTEREST", "ADVANCE", "NAV", "MISCELLANEOUS"],
-      default: "MONTHLY"
+      default: "MONTHLY",
     },
     amount: { type: Number, required: true },
     advancedPayment: { type: Number, default: 0 },
     creditUsed: { type: Number, default: 0 },
-    month: { type: String, required: true },
+    month: { type: String, required: true, trim: true },
     depositDate: { type: Date, default: Date.now },
     proof: { type: String },
     status: {
@@ -53,18 +59,12 @@ const DepositSchema: Schema = new Schema(
   { timestamps: true }
 );
 
-const Deposit = mongoose.models.Deposit || mongoose.model<IDeposit>("Deposit", DepositSchema);
+DepositSchema.index({ organizationId: 1, month: 1, status: 1 });
+DepositSchema.index({ organizationId: 1, userId: 1, month: 1 });
+DepositSchema.index({ organizationId: 1, status: 1, createdAt: -1 });
+DepositSchema.index({ organizationId: 1, depositDate: -1 });
+DepositSchema.index({ userId: 1, createdAt: -1 });
+DepositSchema.index({ aggregationId: 1 });
 
-// Force sync the schema if remarks or new enums are missing from the compiled model (common in dev HMR)
-if (Deposit.schema) {
-  if (!Deposit.schema.paths['remarks']) {
-    Deposit.schema.add({ remarks: { type: String } });
-  }
-  // Force update enum validation if it's stale
-  const typePath = Deposit.schema.path('depositType') as any;
-  if (typePath && typePath.enumValues && !typePath.enumValues.includes('NAV')) {
-    typePath.enumValues.push('NAV', 'MISCELLANEOUS');
-  }
-}
-
-export default Deposit;
+export default (mongoose.models.Deposit as mongoose.Model<IDeposit>) ||
+  mongoose.model<IDeposit>("Deposit", DepositSchema);

@@ -1,109 +1,122 @@
 "use server";
 
 import mongoose from "mongoose";
+import { revalidatePath } from "next/cache";
 import connectDB from "@/lib/db";
+import { withTransaction } from "@/lib/db/transactions";
 import Loan from "@/lib/models/Loan";
 import User from "@/lib/models/User";
 import Organization from "@/lib/models/Organization";
-import Notification from "@/lib/models/Notification";
 import Deposit from "@/lib/models/Deposit";
-import { revalidatePath } from "next/cache";
-import { calculateLoanStats } from "@/lib/utils/loan-calculations";
-import BankLedger from "@/lib/models/BankLedger";
 import Aggregation from "@/lib/models/Aggregation";
-import { parseNepaliMonth, bsToAd, getDaysInMonth, adToBs, NEPALI_MONTHS, getNepaliMonthEndAd } from "@/lib/utils/nepali-date";
-import { getBankLedger, reconcileMonthlyTotals } from "@/lib/actions/bank-ledger";
+import BankLedger from "@/lib/models/BankLedger";
+import Notification from "@/lib/models/Notification";
+import AdminAudit from "@/lib/models/AdminAudit";
+import {
+  requireLoanApprover,
+  requireMemberAccess,
+  requireOrgAdmin,
+  requireSession,
+  actionErrorResponse,
+} from "@/lib/auth/guards";
+import {
+  adToBs,
+  escapeRegex,
+  getNepaliMonthEndAd,
+  parseNepaliMonth,
+} from "@/lib/domain/nepali-date";
+import {
+  calculateLoanStats,
+  DEFAULT_LOAN_PERIOD_DAYS,
+  isLoanSettledComplete,
+  resolveEffectiveRates,
+  type LoanPaymentType,
+  type SettlementAllocations,
+} from "@/lib/domain/loan-math";
+import { getBankLedgerFast, reconcileFromMonth } from "@/lib/services/ledger-service";
+import { uploadDataUriToCloudinary } from "@/lib/services/storage";
 
+const USER_SHORT_FIELDS = "name email accountNumber profileImage advanceBalance phoneNumber";
 
 export async function getLoans(params: {
   organizationId: string;
-  userId?: string;
-  status?: string;
   page?: number;
   limit?: number;
   search?: string;
+  status?: string;
 }) {
-
   try {
-    await connectDB();
-    const { organizationId, userId, status, page = 1, limit = 20, search } = params;
-
-    const query: any = {
-      organizationId,
-      status: { $nin: ["DELETED", "COMPLETED"] }, // Active portfolio excludes history
-    };
-
-    if (search) {
-      const searchRegex = new RegExp(search, "i");
-
-      // 1. Find users matching the search (name, email, accountNumber)
-      const userMatches = await User.find({
-        organizationId,
-        $or: [
-          { name: searchRegex },
-          { email: searchRegex },
-          { accountNumber: searchRegex }
-        ]
-      }).select("_id").lean();
-      const userIds = userMatches.map(u => u._id);
-
-      // 2. Build the OR query for loans
-      const orCriteria: any[] = [
-        { reason: searchRegex }
-      ];
-      if (userIds.length > 0) orCriteria.push({ userId: { $in: userIds } });
-
-      // If search is numeric, also search principalAmount
-      const numSearch = Number(search);
-      if (!isNaN(numSearch)) {
-        orCriteria.push({ principalAmount: numSearch });
-      }
-
-      query.$or = orCriteria;
+    const actor = await requireSession();
+    const orgId = actor.role === "DEVELOPER" ? params.organizationId : actor.organizationId || "";
+    if (!orgId) return { success: false, error: "Organization ID is required." };
+    if (actor.role !== "DEVELOPER" && orgId !== actor.organizationId) {
+      return { success: false, error: "Forbidden: Cross-organization access denied." };
     }
 
-    if (userId) query.userId = userId;
-    if (status && status !== "ALL") query.status = status;
+    await connectDB();
+    const orgObjId = new mongoose.Types.ObjectId(orgId);
+    const page = Math.max(1, params.page || 1);
+    const limit = Math.min(1000, Math.max(1, params.limit || 20));
 
+    const org = await Organization.findById(orgObjId)
+      .select("config.renewalPeriod rateHistory")
+      .lean();
+    const renewalPeriod = org?.config?.renewalPeriod || DEFAULT_LOAN_PERIOD_DAYS;
+    const rateHistory = org?.rateHistory || [];
+
+    const query: Record<string, unknown> = {
+      organizationId: orgObjId,
+      isArchived: { $ne: true },
+    };
+
+    if (actor.role === "USER" && !actor.isSecondaryAdmin && !actor.isLoanApprover) {
+      query.userId = new mongoose.Types.ObjectId(actor.id);
+    }
+
+    if (params.status && params.status !== "all") {
+      query.status = params.status;
+    } else {
+      query.status = { $in: ["PENDING", "APPROVED", "ACTIVE", "OVERDUE"] };
+    }
+
+    if (params.search && params.search.trim()) {
+      const rx = new RegExp(escapeRegex(params.search.trim()), "i");
+      const users = await User.find({
+        organizationId: orgObjId,
+        $or: [{ name: rx }, { accountNumber: rx }, { nickname: rx }],
+      })
+        .select("_id")
+        .lean();
+      query.userId = { $in: users.map((u) => u._id) };
+    }
 
     const skip = (page - 1) * limit;
-
     const [loans, total] = await Promise.all([
       Loan.find(query)
-        .populate("userId", "name email role isLoanApprover advanceBalance profileImage")
-        .sort({ activatedAt: 1, createdAt: 1 })
+        .populate("userId", USER_SHORT_FIELDS)
+        .populate("approvedByIds", "name accountNumber")
+        .sort({ activatedAt: 1, createdAt: -1 })
         .skip(skip)
         .limit(limit)
         .lean(),
       Loan.countDocuments(query),
     ]);
 
-    // Calculate dynamic fields for portfolio view
-    const detailedLoans = loans.map((loan: any) => {
-      const stats = calculateLoanStats(loan);
-      const totalPaid = (loan.payments || []).reduce((sum: number, p: any) => (p.type === "ADVANCE" || p.type === "ORGANIZATION") ? sum : sum + p.amount, 0);
-      return {
-        ...loan,
-        _id: loan._id.toString(),
-        stats,
-        totalPaid,
-      };
-    });
-
-    // Sort by days since last activity descending (Highest Activity Days First)
-    detailedLoans.sort((a, b) => (b.stats?.daysSinceLastEvent || 0) - (a.stats?.daysSinceLastEvent || 0));
+    const enriched = loans.map((loan) => ({
+      ...loan,
+      stats: calculateLoanStats(loan, undefined, {
+        defaultRenewalPeriod: renewalPeriod,
+        rateHistory,
+      }),
+    }));
 
     return {
       success: true,
-      data: JSON.parse(JSON.stringify(detailedLoans)),
-      pagination: {
-        total,
-        pages: Math.ceil(total / limit),
-        currentPage: page,
-      },
+      data: JSON.parse(JSON.stringify(enriched)),
+      pagination: { total, pages: Math.ceil(total / limit), currentPage: page },
     };
-  } catch (error: any) {
-    return { success: false, error: error.message };
+  } catch (error) {
+    return actionErrorResponse(error);
   }
 }
 
@@ -111,104 +124,107 @@ export async function getLoanHistory(params: {
   organizationId: string;
   page?: number;
   limit?: number;
-  asOfDate?: string | Date;
   search?: string;
+  includeArchived?: boolean;
 }) {
-
   try {
-    await connectDB();
-    const { organizationId, page = 1, limit = 20, asOfDate, search } = params;
-    const forceDate = asOfDate ? new Date(asOfDate) : undefined;
+    const { organizationId } = await requireOrgAdmin(params.organizationId, {
+      allowSecondary: true,
+      allowDeveloper: true,
+      verifyActive: false,
+    });
 
-    const query: any = {
-      organizationId,
-      status: { $in: ["COMPLETED", "DELETED"] },
+    await connectDB();
+    const orgObjId = new mongoose.Types.ObjectId(organizationId);
+    const page = Math.max(1, params.page || 1);
+    const limit = Math.min(500, Math.max(1, params.limit || 20));
+
+    const org = await Organization.findById(orgObjId)
+      .select("config.renewalPeriod rateHistory")
+      .lean();
+    const renewalPeriod = org?.config?.renewalPeriod || DEFAULT_LOAN_PERIOD_DAYS;
+    const rateHistory = org?.rateHistory || [];
+
+    const query: Record<string, unknown> = {
+      organizationId: orgObjId,
+      status: { $in: ["COMPLETED", "REJECTED", "DELETED"] },
     };
 
-    if (search) {
-      const searchRegex = new RegExp(search, "i");
-      const userMatches = await User.find({
-        organizationId,
-        $or: [
-          { name: searchRegex },
-          { email: searchRegex },
-          { accountNumber: searchRegex }
-        ]
-      }).select("_id").lean();
-      const userIds = userMatches.map(u => u._id);
-
-      const orCriteria: any[] = [
-        { reason: searchRegex }
-      ];
-      if (userIds.length > 0) orCriteria.push({ userId: { $in: userIds } });
-
-      const numSearch = Number(search);
-      if (!isNaN(numSearch)) {
-        orCriteria.push({ principalAmount: numSearch });
-      }
-
-      query.$or = orCriteria;
+    if (!params.includeArchived) {
+      query.isArchived = { $ne: true };
     }
 
+    if (params.search && params.search.trim()) {
+      const rx = new RegExp(escapeRegex(params.search.trim()), "i");
+      const users = await User.find({
+        organizationId: orgObjId,
+        $or: [{ name: rx }, { accountNumber: rx }],
+      })
+        .select("_id")
+        .lean();
+      query.userId = { $in: users.map((u) => u._id) };
+    }
 
     const skip = (page - 1) * limit;
-
     const [loans, total] = await Promise.all([
       Loan.find(query)
-        .populate("userId", "name email profileImage")
-        .populate("deletedById", "name")
-        .sort({ updatedAt: -1 })
+        .populate("userId", USER_SHORT_FIELDS)
+        .sort({ completedAt: -1, updatedAt: -1 })
         .skip(skip)
         .limit(limit)
         .lean(),
       Loan.countDocuments(query),
     ]);
 
-    const detailedLoans = loans.map((loan: any) => {
-      const stats = calculateLoanStats(loan, forceDate);
-      const totalPaid = (loan.payments || []).reduce((sum: number, p: any) => (p.type === 'ADVANCE' || p.type === 'ORGANIZATION') ? sum : sum + p.amount, 0);
-      return {
-        ...loan,
-        _id: loan._id.toString(),
-        stats,
-        totalPaid,
-      };
-    });
+    const enriched = loans.map((loan) => ({
+      ...loan,
+      stats: calculateLoanStats(loan, undefined, {
+        defaultRenewalPeriod: renewalPeriod,
+        rateHistory,
+      }),
+    }));
 
     return {
       success: true,
-      data: JSON.parse(JSON.stringify(detailedLoans)),
-      pagination: {
-        total,
-        pages: Math.ceil(total / limit),
-        currentPage: page,
-      },
+      data: JSON.parse(JSON.stringify(enriched)),
+      pagination: { total, pages: Math.ceil(total / limit), currentPage: page },
     };
-  } catch (error: any) {
-    return { success: false, error: error.message };
+  } catch (error) {
+    return actionErrorResponse(error);
   }
 }
 
 export async function getUserLoanProfile(userId: string) {
   try {
+    await requireMemberAccess(userId);
     await connectDB();
-    const user = await User.findById(userId).lean();
-    if (!user) throw new Error("User not found");
 
-    const activeLoan = await Loan.findOne({
-      userId,
-      status: { $in: ["PENDING", "APPROVED", "ACTIVE"] }
-    }).sort({ createdAt: -1 }).lean();
+    const user = await User.findById(userId).lean();
+    if (!user) return { success: false, error: "Member not found." };
+
+    const [activeLoan, approvedDeposits] = await Promise.all([
+      Loan.findOne({
+        userId: user._id,
+        status: { $in: ["ACTIVE", "OVERDUE", "PENDING", "APPROVED"] },
+      }).lean(),
+      Deposit.aggregate([
+        { $match: { userId: user._id, status: "APPROVED", depositType: "MONTHLY" } },
+        { $group: { _id: null, total: { $sum: "$amount" } } },
+      ]),
+    ]);
 
     return {
       success: true,
-      data: JSON.parse(JSON.stringify({
-        user,
-        activeLoan
-      }))
+      data: JSON.parse(
+        JSON.stringify({
+          user,
+          activeLoan,
+          totalMonthlySavings: approvedDeposits[0]?.total || 0,
+        })
+      ),
     };
-  } catch (error: any) {
-    return { success: false, error: error.message };
+  } catch (error) {
+    return actionErrorResponse(error);
   }
 }
 
@@ -218,757 +234,909 @@ export async function createLoanRequest(data: {
   principalAmount: number;
   reason: string;
   interestRate?: number;
+  penaltyRate?: number;
+  serviceCharge?: number;
+  activatedAt?: Date | string;
   adminRequesterId?: string;
-  activatedAt?: string;
-  takeServiceCharge?: boolean;
-  recordOutflow?: boolean;
+  isOutflowRecorded?: boolean;
   bankCharge?: number;
 }) {
   try {
+    const { actor, isAdminActor } = await requireMemberAccess(data.userId, {
+      allowFamilySwitch: true,
+      verifyActive: true,
+    });
     await connectDB();
 
-    const org = await Organization.findById(data.organizationId);
-    if (!org) throw new Error("Organization not found");
-
-    const serviceChargeRate = org.config.serviceChargeRate || 0.5;
-    let serviceChargeAmount = (data.principalAmount * serviceChargeRate) / 100;
-    let finalServiceChargeRate = serviceChargeRate;
-
-    // Optional service charge control (default true for backward compatibility)
-    if (data.takeServiceCharge === false) {
-      serviceChargeAmount = 0;
-      finalServiceChargeRate = 0;
+    const member = await User.findById(data.userId).lean();
+    if (!member || !member.organizationId) {
+      return { success: false, error: "Member or organization not found." };
     }
 
-    let initialStatus = "PENDING";
-    let activatedAtDate = undefined;
-    let dueDate = undefined;
-    let approvedByIds: mongoose.Types.ObjectId[] = [];
-
-    // If admin provides an activatedAt date, it's a historical migration
-    if (data.adminRequesterId && data.activatedAt) {
-      initialStatus = "ACTIVE";
-      activatedAtDate = new Date(data.activatedAt);
-      approvedByIds = [new mongoose.Types.ObjectId(data.adminRequesterId)];
-
-      // Set default 180 day deadline for historical loans
-      dueDate = new Date(activatedAtDate);
-      dueDate.setDate(dueDate.getDate() + 180);
+    const organizationId = member.organizationId.toString();
+    if (data.organizationId && data.organizationId !== organizationId) {
+      return { success: false, error: "Forbidden: Organization mismatch." };
     }
 
-    const newLoan = await Loan.create({
-      userId: data.userId,
-      organizationId: data.organizationId,
-      principalAmount: Math.ceil(data.principalAmount),
-      balanceAmount: Math.ceil(data.principalAmount),
-      reason: data.reason,
-      interestRate: data.interestRate || org.config.interestRate,
-      penaltyRate: org.config.penaltyRate || 20,
-      serviceCharge: finalServiceChargeRate,
-      serviceChargeAmount: Math.ceil(serviceChargeAmount),
-      status: initialStatus,
-      activatedAt: activatedAtDate,
+    const principal = Number(data.principalAmount);
+    if (!Number.isFinite(principal) || principal <= 0) {
+      return { success: false, error: "Loan amount must be greater than zero." };
+    }
+
+    const reason = String(data.reason || "").trim();
+    if (reason.length < 3) {
+      return { success: false, error: "Please provide a reason for the loan request." };
+    }
+
+    const org = await Organization.findById(organizationId)
+      .select("config rateHistory")
+      .lean();
+    if (!org) return { success: false, error: "Organization not found." };
+
+    const isDirectAdminActivation = isAdminActor && Boolean(data.activatedAt);
+    const activatedDate = isDirectAdminActivation ? new Date(data.activatedAt!) : undefined;
+    const rateRefDate = activatedDate || new Date();
+    const effectiveRates = resolveEffectiveRates(rateRefDate, org.rateHistory, org.config);
+
+    const interestRate =
+      data.interestRate !== undefined && Number.isFinite(Number(data.interestRate))
+        ? Number(data.interestRate)
+        : effectiveRates.interestRate;
+    const penaltyRate =
+      data.penaltyRate !== undefined && Number.isFinite(Number(data.penaltyRate))
+        ? Number(data.penaltyRate)
+        : effectiveRates.penaltyRate;
+    const serviceCharge =
+      data.serviceCharge !== undefined && Number.isFinite(Number(data.serviceCharge))
+        ? Number(data.serviceCharge)
+        : effectiveRates.serviceChargeRate;
+    const renewalPeriod = org.config?.renewalPeriod || DEFAULT_LOAN_PERIOD_DAYS;
+    const serviceChargeAmount = Math.ceil((principal * serviceCharge) / 100);
+    const bankCharge = Math.max(0, Number(data.bankCharge) || 0);
+
+    const dueDate = activatedDate
+      ? new Date(activatedDate.getTime() + renewalPeriod * 24 * 60 * 60 * 1000)
+      : undefined;
+
+    const loan = await Loan.create({
+      userId: member._id,
+      organizationId: member.organizationId,
+      principalAmount: principal,
+      balanceAmount: principal,
+      reason: reason.slice(0, 500),
+      interestRate,
+      penaltyRate,
+      serviceCharge,
+      serviceChargeAmount,
+      status: isDirectAdminActivation ? "ACTIVE" : "PENDING",
+      approvedByIds: isDirectAdminActivation ? [new mongoose.Types.ObjectId(actor.id)] : [],
+      verifiedById: isDirectAdminActivation ? new mongoose.Types.ObjectId(actor.id) : undefined,
+      activatedAt: activatedDate,
       dueDate,
-      approvedByIds,
-      isOutflowRecorded: data.recordOutflow ?? true,
-      bankCharge: data.bankCharge !== undefined ? Math.ceil(Number(data.bankCharge)) : 0,
+      isOutflowRecorded: data.isOutflowRecorded !== false,
+      bankCharge,
     });
 
-    // Only notify approvers if the loan is actually pending
-    if (initialStatus === "PENDING") {
-      const approvers = await User.find({
-        organizationId: data.organizationId,
-        isLoanApprover: true
-      });
-
-      let requesterName = "A member";
-      if (data.adminRequesterId) {
-        const admin = await User.findById(data.adminRequesterId);
-        if (admin) requesterName = `Admin ${admin.name} (on behalf of user)`;
-      } else {
-        const user = await User.findById(data.userId);
-        if (user) requesterName = user.name;
+    if (isDirectAdminActivation && activatedDate) {
+      const bs = adToBs(activatedDate);
+      if (bs.monthName && bs.year) {
+        await reconcileFromMonth(organizationId, `${bs.monthName} ${bs.year}`).catch(console.error);
       }
-
-      const notifications = approvers.map(approver => ({
-        senderId: data.adminRequesterId || data.userId,
-        recipientId: approver._id,
-        title: "New Loan Request",
-        message: `${requesterName} has requested a loan of Rs. ${data.principalAmount}.`,
-        type: "INFO",
-        isRead: false
-      }));
-      await Notification.insertMany(notifications);
-    }
-
-    if (initialStatus === "ACTIVE" && activatedAtDate) {
-      const bsDate = adToBs(activatedAtDate);
-      const monthStr = `${NEPALI_MONTHS[bsDate.month - 1]} ${bsDate.year}`;
-      await reconcileMonthlyTotals(data.organizationId, monthStr).catch(console.error);
-    }
-
-    revalidatePath("/dashboard/loans");
-    return { success: true, data: JSON.parse(JSON.stringify(newLoan)) };
-  } catch (error: any) {
-    return { success: false, error: error.message };
-  }
-}
-
-export async function approveLoan(loanId: string, approverId: string) {
-  try {
-    await connectDB();
-    const loan = await Loan.findById(loanId).populate("userId");
-    if (!loan) throw new Error("Loan not found");
-
-    const requester = loan.userId as any;
-
-    if (loan.approvedByIds.includes(new mongoose.Types.ObjectId(approverId))) {
-      throw new Error("You have already approved this loan");
-    }
-
-    loan.approvedByIds.push(new mongoose.Types.ObjectId(approverId));
-
-    const currentApprovers = await User.find({ _id: { $in: loan.approvedByIds } });
-    const adminApprovals = currentApprovers.filter(u => u.role === "ADMIN").length;
-    const totalApprovals = loan.approvedByIds.length;
-    const isRequesterApprover = requester.isLoanApprover || requester.role === "ADMIN";
-
-    let isFullyApproved = false;
-    if (isRequesterApprover) {
-      if (totalApprovals >= 2 && adminApprovals >= 1) isFullyApproved = true;
     } else {
-      if (totalApprovals >= 2) isFullyApproved = true;
+      await Notification.create({
+        organizationId: member.organizationId,
+        senderId: new mongoose.Types.ObjectId(actor.id),
+        targetRole: "ADMIN",
+        relatedId: loan._id,
+        title: "New Loan Application",
+        message: `${member.name} requested a loan of Rs. ${principal.toLocaleString()}.`,
+        type: "INFO",
+        isRead: false,
+      });
     }
 
-    if (isFullyApproved) {
-      loan.status = "APPROVED";
-
-      const admins = await User.find({ organizationId: loan.organizationId, role: "ADMIN" });
-      const notifications = admins.map(admin => ({
-        senderId: approverId,
-        recipientId: admin._id,
-        title: "Loan Ready for Verification",
-        message: `Loan for ${requester.name} (Rs. ${loan.principalAmount}) has been approved by required parties.`,
-        type: "SUCCESS",
-        isRead: false
-      }));
-      await Notification.insertMany(notifications);
-    }
-
-    await loan.save();
     revalidatePath("/dashboard/loans");
-    return { success: true };
-  } catch (error: any) {
-    return { success: false, error: error.message };
+    revalidatePath("/dashboard");
+    return { success: true, data: JSON.parse(JSON.stringify(loan)) };
+  } catch (error) {
+    return actionErrorResponse(error);
   }
 }
 
-export async function verifyLoan(loanId: string, adminId: string, recordOutflow: boolean = true) {
+export async function approveLoan(loanId: string, _ignoredApproverId?: string) {
   try {
     await connectDB();
     const loan = await Loan.findById(loanId);
-    if (!loan) throw new Error("Loan not found");
+    if (!loan) return { success: false, error: "Loan not found." };
 
-    const admin = await User.findById(adminId);
-    if (!admin || admin.role !== "ADMIN") throw new Error("Unauthorized: Only admins can verify loans");
+    const approver = await requireLoanApprover(loan.organizationId.toString());
 
-    if (loan.status !== "APPROVED" && loan.status !== "PENDING") {
-      throw new Error("Loan must be in PENDING or APPROVED status for activation");
+    if (loan.status !== "PENDING") {
+      return { success: false, error: `Cannot approve loan in ${loan.status} status.` };
+    }
+    if (loan.userId.toString() === approver.id) {
+      return { success: false, error: "You cannot approve your own loan application." };
     }
 
-    const now = new Date();
-    loan.status = "ACTIVE";
-    loan.activatedAt = now;
-    loan.verifiedById = new mongoose.Types.ObjectId(adminId);
-    loan.isOutflowRecorded = recordOutflow;
+    // FIXED: String comparison on ObjectIds prevents single-user double-approval!
+    const alreadyApproved = loan.approvedByIds.some((id) => id.toString() === approver.id);
+    if (alreadyApproved) {
+      return { success: false, error: "You have already approved this loan." };
+    }
 
-    const dueDate = new Date(now);
-    dueDate.setDate(dueDate.getDate() + 180);
-    loan.dueDate = dueDate;
+    loan.approvedByIds.push(new mongoose.Types.ObjectId(approver.id));
 
+    if (loan.approvedByIds.length >= 2) {
+      loan.status = "APPROVED";
+    }
     await loan.save();
 
     await Notification.create({
-      senderId: adminId,
+      organizationId: loan.organizationId,
+      senderId: new mongoose.Types.ObjectId(approver.id),
       recipientId: loan.userId,
-      title: "Loan Activated",
-      message: `Your loan of Rs. ${loan.principalAmount} has been verified and activated.`,
+      relatedId: loan._id,
+      title: loan.status === "APPROVED" ? "Loan Approved (Ready for Disbursement)" : "Loan Co-Approval Received",
+      message:
+        loan.status === "APPROVED"
+          ? `Your loan of Rs. ${loan.principalAmount.toLocaleString()} has received full committee approval.`
+          : `1 of 2 committee approvals received for your loan of Rs. ${loan.principalAmount.toLocaleString()}.`,
       type: "SUCCESS",
-      isRead: false
+      isRead: false,
     });
 
-    const bsDate = adToBs(now);
-    const monthStr = `${NEPALI_MONTHS[bsDate.month - 1]} ${bsDate.year}`;
-    await reconcileMonthlyTotals(loan.organizationId.toString(), monthStr).catch(console.error);
-
     revalidatePath("/dashboard/loans");
-    return { success: true };
-  } catch (error: any) {
-    return { success: false, error: error.message };
+    return { success: true, data: JSON.parse(JSON.stringify(loan)) };
+  } catch (error) {
+    return actionErrorResponse(error);
   }
 }
 
-export async function rejectLoan(loanId: string, adminId: string, reason: string) {
+export async function verifyLoan(
+  loanId: string,
+  _ignoredAdminId?: string,
+  recordOutflow = true,
+  bankCharge = 0
+) {
   try {
     await connectDB();
-    await Loan.findByIdAndUpdate(loanId, {
-      status: "REJECTED",
-      rejectionReason: reason
+    const existing = await Loan.findById(loanId).lean();
+    if (!existing) return { success: false, error: "Loan not found." };
+
+    const { user: admin, organizationId } = await requireOrgAdmin(
+      existing.organizationId.toString(),
+      { allowSecondary: true, allowDeveloper: false }
+    );
+
+    if (existing.status !== "APPROVED" && existing.status !== "PENDING") {
+      return { success: false, error: `Loan in ${existing.status} status cannot be activated.` };
+    }
+
+    const org = await Organization.findById(organizationId).select("config.renewalPeriod").lean();
+    const renewalPeriod = org?.config?.renewalPeriod || DEFAULT_LOAN_PERIOD_DAYS;
+    const now = new Date();
+    const dueDate = new Date(now.getTime() + renewalPeriod * 24 * 60 * 60 * 1000);
+
+    const updated = await Loan.findOneAndUpdate(
+      { _id: loanId, status: { $in: ["APPROVED", "PENDING"] } },
+      {
+        $set: {
+          status: "ACTIVE",
+          verifiedById: new mongoose.Types.ObjectId(admin.id),
+          activatedAt: now,
+          dueDate,
+          isOutflowRecorded: recordOutflow,
+          bankCharge: Math.max(0, Number(bankCharge) || 0),
+        },
+      },
+      { new: true }
+    );
+
+    if (!updated) return { success: false, error: "Loan was already processed." };
+
+    await Notification.create({
+      organizationId: updated.organizationId,
+      senderId: new mongoose.Types.ObjectId(admin.id),
+      recipientId: updated.userId,
+      relatedId: updated._id,
+      title: "Loan Disbursed & Active",
+      message: `Your loan of Rs. ${updated.principalAmount.toLocaleString()} is now active.`,
+      type: "SUCCESS",
+      isRead: false,
+    });
+
+    const bs = adToBs(now);
+    if (bs.monthName && bs.year) {
+      await reconcileFromMonth(organizationId, `${bs.monthName} ${bs.year}`).catch(console.error);
+    }
+
+    revalidatePath("/dashboard/loans");
+    return { success: true, data: JSON.parse(JSON.stringify(updated)) };
+  } catch (error) {
+    return actionErrorResponse(error);
+  }
+}
+
+export async function rejectLoan(loanId: string, _ignoredAdminId: string, reason: string) {
+  try {
+    await connectDB();
+    const existing = await Loan.findById(loanId).lean();
+    if (!existing) return { success: false, error: "Loan not found." };
+
+    const { user: admin } = await requireOrgAdmin(existing.organizationId.toString(), {
+      allowSecondary: true,
+      allowDeveloper: false,
+    });
+
+    const updated = await Loan.findOneAndUpdate(
+      { _id: loanId, status: { $in: ["PENDING", "APPROVED"] } },
+      {
+        $set: {
+          status: "REJECTED",
+          rejectionReason: String(reason || "Rejected by administrator").slice(0, 500),
+        },
+      },
+      { new: true }
+    );
+
+    if (!updated) {
+      return { success: false, error: "Only pending or approved loans can be rejected." };
+    }
+
+    await Notification.create({
+      organizationId: updated.organizationId,
+      senderId: new mongoose.Types.ObjectId(admin.id),
+      recipientId: updated.userId,
+      relatedId: updated._id,
+      title: "Loan Application Rejected",
+      message: `Your loan request was rejected. Reason: ${updated.rejectionReason}`,
+      type: "WARNING",
+      isRead: false,
     });
 
     revalidatePath("/dashboard/loans");
     return { success: true };
-  } catch (error: any) {
-    return { success: false, error: error.message };
+  } catch (error) {
+    return actionErrorResponse(error);
   }
 }
 
 export async function settleLoan(params: {
   loanId: string;
-  adminId: string;
-  allocations: {
-    type: "INTEREST" | "PRINCIPAL" | "PENALTY" | "RENEWAL" | "SERVICE_CHARGE" | "ADVANCE" | "ORGANIZATION";
-    amount: number;
-  }[];
-  date?: string | Date;
-  note?: string;
-  useAdvance?: number; // Amount to deduct from user's global advanceBalance
-  renewalParams?: { extensionDays: number; renewalAmount: number };
+  adminId?: string;
+  allocations: Array<{ type: LoanPaymentType; amount: number }>;
+  useAdvance?: number;
+  shouldRenew?: boolean;
+  renewalFee?: number;
+  isFullSettlement?: boolean;
+  waivedAmount?: number;
+  waiverReason?: string;
+  paymentDate?: Date | string;
+  proof?: string;
 }) {
   try {
     await connectDB();
-    const loan = await Loan.findById(params.loanId);
-    if (!loan) throw new Error("Loan not found");
-    if (loan.status !== "ACTIVE") throw new Error("Only ACTIVE loans can be settled");
+    const checkLoan = await Loan.findById(params.loanId).select("organizationId").lean();
+    if (!checkLoan) return { success: false, error: "Loan not found." };
 
-    // Clear unverified payment requests as they are now being verified/replaced in this transaction
-    loan.payments = loan.payments.filter((p: any) => p.verified !== false);
+    const { user: admin, organizationId } = await requireOrgAdmin(
+      checkLoan.organizationId.toString(),
+      { allowSecondary: true, allowDeveloper: false }
+    );
 
-    const admin = await User.findById(params.adminId);
-    if (!admin || admin.role !== "ADMIN") throw new Error("Unauthorized");
-
-    const member = await User.findById(loan.userId);
-    if (!member) throw new Error("Member not found");
-
-    // VALIDATION: If using advance credits, check balance
-    if (params.useAdvance && params.useAdvance > (member.advanceBalance || 0)) {
-      throw new Error(`Insufficient advance balance. Available: Rs. ${member.advanceBalance || 0}`);
+    const useAdvance = Number(params.useAdvance) || 0;
+    if (!Number.isFinite(useAdvance) || useAdvance < 0) {
+      return { success: false, error: "Advance credit to apply cannot be negative." };
     }
 
-    if (!params.allocations || params.allocations.length === 0) {
-      throw new Error("No allocations provided");
+    const waivedAmount = Math.max(0, Math.ceil(Number(params.waivedAmount) || 0));
+    if (waivedAmount > 0 && admin.role !== "ADMIN") {
+      return {
+        success: false,
+        error: "Only the Primary Administrator may apply a settlement interest/fee waiver.",
+      };
     }
 
-    const totalTransactionAmount = params.allocations.reduce((sum, a) => sum + Math.ceil(a.amount), 0);
+    const paymentDate = params.paymentDate ? new Date(params.paymentDate) : new Date();
+    if (Number.isNaN(paymentDate.getTime())) {
+      return { success: false, error: "Invalid payment date." };
+    }
 
-    if (totalTransactionAmount <= 0) throw new Error("Total payment must be greater than 0");
+    const org = await Organization.findById(organizationId)
+      .select("config rateHistory")
+      .lean();
+    const renewalPeriod = org?.config?.renewalPeriod || DEFAULT_LOAN_PERIOD_DAYS;
+    const rateHistory = org?.rateHistory || [];
 
-    const paymentDate = params.date ? new Date(params.date) : new Date();
-    // Calculate current stats before processing
-    const stats = calculateLoanStats(loan, paymentDate);
-
-
-    // If renewal is requested, verify that EVERYTHING except principal is cleared in this transaction
-    if (params.renewalParams) {
-      const currentPrincipalDebt = Math.ceil(loan.principalAmount - (loan.principalPaid || 0));
-      const extrasOutstandingBeforeThisPayment = Math.ceil(stats.outstandingAmount - currentPrincipalDebt);
-
-      const allocatedToExtras = params.allocations
-        .filter(a => a.type !== "PRINCIPAL")
-        .reduce((sum, a) => sum + a.amount, 0);
-
-      const totalRequiredToClearExtras = extrasOutstandingBeforeThisPayment + params.renewalParams.renewalAmount;
-
-      if (Math.ceil(allocatedToExtras) < Math.ceil(totalRequiredToClearExtras)) {
-        throw new Error(`Insufficient funds to renew. Must pay at least Rs. ${Math.ceil(totalRequiredToClearExtras)} to cover interest and fees.`);
+    const result = await withTransaction(async (session) => {
+      const loan = await Loan.findById(params.loanId).session(session || null);
+      if (!loan) throw new Error("Loan not found.");
+      if (loan.status !== "ACTIVE" && loan.status !== "OVERDUE") {
+        throw new Error(`Cannot settle loan in ${loan.status} status.`);
       }
 
-      // Proceed with renewal logic
-      const prevDueDate = loan.dueDate ? new Date(loan.dueDate) : undefined;
-      const newDueDate = new Date(paymentDate);
-      newDueDate.setDate(newDueDate.getDate() + params.renewalParams.extensionDays);
-
-      loan.renewalHistory = loan.renewalHistory || [];
-      loan.renewalHistory.push({
-        date: paymentDate,
-        renewalAmount: params.renewalParams.renewalAmount,
-        extensionDays: params.renewalParams.extensionDays,
-        prevDueDate,
-        newDueDate,
-        adminId: new mongoose.Types.ObjectId(params.adminId),
+      const stats = calculateLoanStats(loan, paymentDate, {
+        defaultRenewalPeriod: renewalPeriod,
+        rateHistory,
       });
 
-      if (params.renewalParams.renewalAmount > 0) {
-        loan.renewalAmount = (loan.renewalAmount || 0) + params.renewalParams.renewalAmount;
+      // Remove unverified member submissions being superseded by this admin settlement
+      loan.payments = loan.payments.filter((p) => p.verified === true);
+
+      const applied: SettlementAllocations = {
+        SERVICE_CHARGE: 0,
+        RENEWAL: 0,
+        PENALTY: 0,
+        INTEREST: 0,
+        PRINCIPAL: 0,
+        ADVANCE: 0,
+        ORGANIZATION: 0,
+      };
+
+      const validAllocations = (params.allocations || [])
+        .map((a) => ({ type: a.type, amount: Math.ceil(Number(a.amount) || 0) }))
+        .filter((a) => a.amount > 0);
+
+      if (validAllocations.length === 0) {
+        throw new Error("At least one positive settlement allocation is required.");
       }
 
-      loan.renewalCount = (loan.renewalCount || 0) + 1;
-      loan.dueDate = newDueDate;
-    }
-
-    // Exclude ADVANCE and ORGANIZATION entries from the debt-cleared tally — they are stored credits or surplus, not debt payments
-    const previousTotalPaid = (loan.payments || []).reduce((sum: number, p: any) => (p.type === 'ADVANCE' || p.type === 'ORGANIZATION') ? sum : sum + p.amount, 0);
-
-    // Process each allocation
-    const ceilAllocations = params.allocations.map(alloc => ({
-      ...alloc,
-      amount: Math.ceil(alloc.amount)
-    }));
-
-    // Add to payments history
-    ceilAllocations.forEach(alloc => {
-      if (alloc.amount <= 0) return;
-
-      // Update individual trackers
-      if (alloc.type === "PRINCIPAL") {
-        loan.principalPaid = (loan.principalPaid || 0) + alloc.amount;
-        loan.balanceAmount = Math.max(0, loan.principalAmount - loan.principalPaid);
-      }
-      if (alloc.type === "INTEREST") loan.interestPaid = (loan.interestPaid || 0) + alloc.amount;
-      if (alloc.type === "PENALTY") loan.penaltyPaid = (loan.penaltyPaid || 0) + alloc.amount;
-      if (alloc.type === "RENEWAL") loan.renewalPaid = (loan.renewalPaid || 0) + alloc.amount;
-      if (alloc.type === "SERVICE_CHARGE") loan.serviceChargePaid = (loan.serviceChargePaid || 0) + alloc.amount;
-      if (alloc.type === "ADVANCE") {
-        loan.advancePaid = (loan.advancePaid || 0) + alloc.amount;
+      for (const a of validAllocations) {
+        applied[a.type] = (applied[a.type] || 0) + a.amount;
       }
 
-      loan.payments.push({
-        date: paymentDate,
-        amount: alloc.amount,
-        type: alloc.type,
-        proof: params.note || (params.useAdvance ? `Paid via Advance (Rs. ${params.useAdvance})` : undefined),
-        verified: true,
-      });
-    });
+      // Renewal validation: exclude ADVANCE/ORGANIZATION from extras check!
+      const newRenewalFee = params.shouldRenew ? Math.max(0, Math.ceil(Number(params.renewalFee) || 0)) : 0;
+      if (params.shouldRenew) {
+        const requiredExtras =
+          stats.unpaidSC +
+          stats.unpaidBaseInterest +
+          stats.unpaidPenaltyInterest +
+          stats.unpaidRenewal +
+          newRenewalFee;
+        const paidExtras =
+          applied.SERVICE_CHARGE + applied.INTEREST + applied.PENALTY + applied.RENEWAL;
+        if (paidExtras < requiredExtras) {
+          throw new Error(
+            `Renewal requires clearing all accrued interest, penalties, and fees (Rs. ${requiredExtras}).`
+          );
+        }
+      }
 
-    // CRITICAL: If advance credit was used, record the deduction in the payments history
-    // so the global audit aggregation (which sums ADVANCE types) correctly deducts it.
-    if (params.useAdvance && params.useAdvance > 0) {
-      loan.advancePaid = (loan.advancePaid || 0) - params.useAdvance;
-      loan.payments.push({
-        date: paymentDate,
-        amount: -params.useAdvance,
-        type: "ADVANCE",
-        proof: `Credit Consumption for Loan Settlement`,
-        verified: true,
-      });
-    }
+      // Atomic advance balance debit/credit
+      const netAdvanceDelta = applied.ADVANCE - useAdvance;
+      if (useAdvance > 0) {
+        const updatedUser = await User.findOneAndUpdate(
+          { _id: loan.userId, advanceBalance: { $gte: useAdvance } },
+          { $inc: { advanceBalance: netAdvanceDelta } },
+          { session, new: true }
+        );
+        if (!updatedUser) {
+          throw new Error("Insufficient member advance credit balance.");
+        }
+        loan.payments.push({
+          date: paymentDate,
+          amount: -useAdvance,
+          type: "ADVANCE",
+          verified: true,
+        });
+      } else if (applied.ADVANCE > 0) {
+        await User.findByIdAndUpdate(
+          loan.userId,
+          { $inc: { advanceBalance: applied.ADVANCE } },
+          { session }
+        );
+      }
 
-    const orgSurplusAllocations = ceilAllocations.filter(a => a.type === "ORGANIZATION");
-    if (orgSurplusAllocations.length > 0) {
-      const bsDate = adToBs(paymentDate);
-      const targetMonth = `${NEPALI_MONTHS[bsDate.month - 1]} ${bsDate.year}`;
-      for (const alloc of orgSurplusAllocations) {
-        await Aggregation.create({
-           organizationId: loan.organizationId,
-           adminId: params.adminId,
-           type: "MISCELLANEOUS",
-           amount: alloc.amount,
-           month: targetMonth,
-           date: paymentDate,
-           remarks: `Surplus from Loan Settlement (Loan ID: ${loan._id.toString().slice(-6)})`
+      // Push all verified settlement payments with identical batch timestamp
+      for (const a of validAllocations) {
+        loan.payments.push({
+          date: paymentDate,
+          amount: a.amount,
+          type: a.type,
+          proof: params.proof,
+          verified: true,
         });
       }
-    }
 
-    // 1. Calculate Advance Dynamics
-    const advanceEarned = ceilAllocations
-      .filter(a => a.type === "ADVANCE")
-      .reduce((sum, a) => sum + a.amount, 0);
-    const orgEarned = ceilAllocations
-      .filter(a => a.type === "ORGANIZATION")
-      .reduce((sum, a) => sum + a.amount, 0);
-    const advanceUsed = params.useAdvance || 0;
-    const netAdvanceChange = advanceEarned - advanceUsed;
+      // Update cached counters
+      loan.principalPaid = (loan.principalPaid || 0) + applied.PRINCIPAL;
+      loan.interestPaid = (loan.interestPaid || 0) + applied.INTEREST;
+      loan.penaltyPaid = (loan.penaltyPaid || 0) + applied.PENALTY;
+      loan.serviceChargePaid = (loan.serviceChargePaid || 0) + applied.SERVICE_CHARGE;
+      loan.renewalPaid = (loan.renewalPaid || 0) + applied.RENEWAL;
+      loan.advancePaid = (loan.advancePaid || 0) + netAdvanceDelta;
+      loan.balanceAmount = Math.max(0, loan.principalAmount - loan.principalPaid);
 
-    // 2. Recalculate full settlement status
-    // NOTE: ADVANCE and ORGANIZATION allocations are not debt-clearing.
-    const debtClearingAmount = totalTransactionAmount - advanceEarned - orgEarned;
-    const finalTotalPaid = previousTotalPaid + debtClearingAmount;
+      // Record ORGANIZATION surplus as MISCELLANEOUS aggregation
+      if (applied.ORGANIZATION > 0) {
+        const bs = adToBs(paymentDate);
+        const monthStr = `${bs.monthName} ${bs.year}`;
+        await Aggregation.create(
+          [
+            {
+              organizationId: loan.organizationId,
+              adminId: new mongoose.Types.ObjectId(admin.id),
+              type: "MISCELLANEOUS",
+              memberId: loan.userId,
+              amount: applied.ORGANIZATION,
+              month: monthStr,
+              date: paymentDate,
+              remarks: `Loan Settlement Surplus (${loan._id})`,
+            },
+          ],
+          { session }
+        );
+      }
 
-    // For renewal cases, the loan is NEVER completed because it is being extended
-    const isFullySettled = !params.renewalParams && finalTotalPaid >= stats.totalAmountToPay;
+      // Apply renewal if requested
+      if (params.shouldRenew) {
+        const prevDueDate = loan.dueDate ? new Date(loan.dueDate) : paymentDate;
+        const baseForNewDue =
+          prevDueDate.getTime() > paymentDate.getTime() ? prevDueDate : paymentDate;
+        const newDueDate = new Date(
+          baseForNewDue.getTime() + renewalPeriod * 24 * 60 * 60 * 1000
+        );
+        loan.renewalAmount = (loan.renewalAmount || 0) + newRenewalFee;
+        loan.renewalCount = (loan.renewalCount || 0) + 1;
+        loan.dueDate = newDueDate;
+        loan.status = "ACTIVE";
+        loan.renewalHistory.push({
+          date: paymentDate,
+          renewalAmount: newRenewalFee,
+          extensionDays: renewalPeriod,
+          prevDueDate,
+          newDueDate,
+          adminId: new mongoose.Types.ObjectId(admin.id),
+        });
+      }
 
-    if (isFullySettled) {
-      loan.status = "COMPLETED";
-      loan.completedAt = new Date();
-    } else if (params.renewalParams) {
-      // Ensure status is active for renewed loans
-      loan.status = "ACTIVE";
-    }
+      // Strict completion check (with optional Primary-Admin waiver) & backdated completedAt = paymentDate!
+      const fullyCleared = isLoanSettledComplete(stats, applied, newRenewalFee, waivedAmount);
+      if (params.isFullSettlement && !fullyCleared) {
+        throw new Error(
+          "Full Settlement requires clearing the entire remaining principal and all unpaid interest/fees (or applying an approved waiver)."
+        );
+      }
 
-    // 3. Persist Changes (Atomic increment for User balance)
-    await Promise.all([
-      loan.save(),
-      User.findByIdAndUpdate(loan.userId, {
-        $inc: { advanceBalance: netAdvanceChange }
-      })
-    ]);
+      if (fullyCleared) {
+        loan.status = "COMPLETED";
+        loan.completedAt = paymentDate;
+        loan.balanceAmount = 0;
+        loan.waivedAmount = (loan.waivedAmount || 0) + waivedAmount;
+        loan.settledSnapshot = {
+          settledAt: paymentDate,
+          lockedAt: new Date(),
+          finalBaseInterest: stats.baseInterest,
+          finalPenaltyInterest: stats.exceedInterest,
+          finalServiceCharge: loan.serviceChargeAmount || 0,
+          finalRenewal: loan.renewalAmount || 0,
+          waivedAmount: loan.waivedAmount,
+          waiverReason: params.waiverReason?.trim() || undefined,
+          settledBy: new mongoose.Types.ObjectId(admin.id),
+        };
+      }
 
-    // Notify member
-    await Notification.create({
-      senderId: params.adminId,
-      recipientId: loan.userId,
-      title: isFullySettled ? "Loan Fully Settled 🎉" : "Loan Payment Recorded",
-      message: isFullySettled
-        ? `Congratulations! Your loan of Rs. ${loan.principalAmount} has been fully settled.`
-        : `A settlement of Rs. ${totalTransactionAmount.toLocaleString()} has been recorded on your loan (${params.allocations.map(a => a.type).join(", ")}).`,
-      type: isFullySettled ? "SUCCESS" : "INFO",
-      isRead: false,
+      await loan.save({ session });
+
+      if (waivedAmount > 0) {
+        await AdminAudit.create(
+          [
+            {
+              adminId: admin.id,
+              organizationId,
+              action: "LOAN_SETTLEMENT_WAIVER",
+              newValues: {
+                loanId: loan._id,
+                waivedAmount,
+                waiverReason: params.waiverReason,
+                paymentDate,
+              },
+              status: "SUCCESS",
+            },
+          ],
+          { session }
+        );
+      }
+
+      await Notification.create(
+        [
+          {
+            organizationId: loan.organizationId,
+            senderId: new mongoose.Types.ObjectId(admin.id),
+            recipientId: loan.userId,
+            relatedId: loan._id,
+            title: loan.status === "COMPLETED" ? "Loan Fully Settled!" : "Loan Payment Recorded",
+            message:
+              loan.status === "COMPLETED"
+                ? `Your loan of Rs. ${loan.principalAmount.toLocaleString()} has been completely paid off.`
+                : `A loan payment of Rs. ${validAllocations
+                    .reduce((s, a) => s + a.amount, 0)
+                    .toLocaleString()} has been verified.`,
+            type: "SUCCESS",
+            isRead: false,
+          },
+        ],
+        { session }
+      );
+
+      return loan;
     });
 
-    const bsDate = adToBs(paymentDate);
-    const monthStr = `${NEPALI_MONTHS[bsDate.month - 1]} ${bsDate.year}`;
-    await reconcileMonthlyTotals(loan.organizationId.toString(), monthStr).catch(console.error);
+    const bs = adToBs(paymentDate);
+    if (bs.monthName && bs.year) {
+      await reconcileFromMonth(organizationId, `${bs.monthName} ${bs.year}`).catch(console.error);
+    }
 
     revalidatePath("/dashboard/loans");
-    return { success: true, isFullySettled };
-  } catch (error: any) {
-    return { success: false, error: error.message };
+    return { success: true, data: JSON.parse(JSON.stringify(result)) };
+  } catch (error) {
+    return actionErrorResponse(error);
   }
 }
 
-export async function undoLastSettlement(params: {
-  loanId: string;
-  adminId: string;
-}) {
+export async function undoLastSettlement(params: { loanId: string; adminId?: string }) {
   try {
     await connectDB();
+    const checkLoan = await Loan.findById(params.loanId).select("organizationId").lean();
+    if (!checkLoan) return { success: false, error: "Loan not found." };
 
-    const admin = await User.findById(params.adminId);
-    if (!admin || admin.role !== "ADMIN") throw new Error("Unauthorized");
+    const { user: admin, organizationId } = await requireOrgAdmin(
+      checkLoan.organizationId.toString(),
+      { allowSecondary: false, allowDeveloper: false }
+    );
 
-    const loan = await Loan.findById(params.loanId);
-    if (!loan) throw new Error("Loan not found");
-    if (!loan.payments || loan.payments.length === 0) throw new Error("No payments found to undo");
+    const affectedDate = await withTransaction(async (session) => {
+      const loan = await Loan.findById(params.loanId).session(session || null);
+      if (!loan) throw new Error("Loan not found.");
 
-    const member = await User.findById(loan.userId);
-    if (!member) throw new Error("Member not found");
+      const verified = loan.payments.filter((p) => p.verified === true);
+      if (verified.length === 0) throw new Error("No verified settlements to undo.");
 
-    // Identify the latest batch of payments by shared effective date
-    // Sort by date desc to get the most recent one
-    const sortedPayments = [...loan.payments].sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
-    const latestDate = new Date(sortedPayments[0].date);
+      const latestTimestamp = Math.max(...verified.map((p) => new Date(p.date).getTime()));
+      const batch = verified.filter((p) => new Date(p.date).getTime() === latestTimestamp);
+      const remaining = loan.payments.filter(
+        (p) => !(p.verified === true && new Date(p.date).getTime() === latestTimestamp)
+      );
 
-    // Filter all payments that happened at the exact same effective date (The Batch)
-    const toRevert = loan.payments.filter((p: any) => new Date(p.date).getTime() === latestDate.getTime());
-
-    if (toRevert.length === 0) throw new Error("Could not identify the last payment batch");
-
-    // 1. Revert trackable amounts
-    toRevert.forEach((p: any) => {
-      if (p.type === "PRINCIPAL") {
-        loan.principalPaid = Math.max(0, (loan.principalPaid || 0) - p.amount);
-      } else if (p.type === "INTEREST") {
-        loan.interestPaid = Math.max(0, (loan.interestPaid || 0) - p.amount);
-      } else if (p.type === "PENALTY") {
-        loan.penaltyPaid = Math.max(0, (loan.penaltyPaid || 0) - p.amount);
-      } else if (p.type === "RENEWAL") {
-        loan.renewalPaid = Math.max(0, (loan.renewalPaid || 0) - p.amount);
-      } else if (p.type === "SERVICE_CHARGE") {
-        loan.serviceChargePaid = Math.max(0, (loan.serviceChargePaid || 0) - p.amount);
-      } else if (p.type === "ADVANCE") {
-        loan.advancePaid = Math.max(0, (loan.advancePaid || 0) - p.amount);
-      }
-    });
-
-    // 2. Restore core principal balance
-    loan.balanceAmount = Math.max(0, loan.principalAmount - (loan.principalPaid || 0));
-
-    // 3. Remove payments from history
-    loan.payments = loan.payments.filter((p: any) => new Date(p.date).getTime() !== latestDate.getTime());
-
-    // 4. Calculate Reversal Dynamics
-    const advanceToRevert = toRevert
-      .filter((p: any) => p.type === "ADVANCE")
-      .reduce((sum: number, p: any) => sum + p.amount, 0);
-
-    const orgPaymentsToRevert = toRevert.filter((p: any) => p.type === "ORGANIZATION");
-    if (orgPaymentsToRevert.length > 0) {
-      await Aggregation.deleteMany({
-         organizationId: loan.organizationId,
-         date: latestDate,
-         type: "MISCELLANEOUS",
-         remarks: { $regex: loan._id.toString().slice(-6) }
-      });
-    }
-
-    // 5. Save both (Atomic decrement for User balance)
-    await Promise.all([
-      loan.save(),
-      User.findByIdAndUpdate(loan.userId, {
-        $inc: { advanceBalance: -advanceToRevert }
-      })
-    ]);
-    const lastRenewal = loan.renewalHistory && loan.renewalHistory.length > 0
-      ? loan.renewalHistory[loan.renewalHistory.length - 1]
-      : null;
-
-    if (lastRenewal && new Date(lastRenewal.date).getTime() === latestDate.getTime()) {
-      // Revert due date and count
-      loan.dueDate = lastRenewal.prevDueDate;
-      loan.renewalCount = Math.max(0, (loan.renewalCount || 0) - 1);
-
-      // If the renewal charge was part of this batch, it's already subtracted from loan.renewalPaid above.
-      // We also need to subtract from the total renewal target if it added to it
-      if (lastRenewal.renewalAmount > 0) {
-        loan.renewalAmount = Math.max(0, (loan.renewalAmount || 0) - lastRenewal.renewalAmount);
+      let advanceReverse = 0;
+      for (const p of batch) {
+        if (p.type === "PRINCIPAL") loan.principalPaid = Math.max(0, (loan.principalPaid || 0) - p.amount);
+        if (p.type === "INTEREST") loan.interestPaid = Math.max(0, (loan.interestPaid || 0) - p.amount);
+        if (p.type === "PENALTY") loan.penaltyPaid = Math.max(0, (loan.penaltyPaid || 0) - p.amount);
+        if (p.type === "SERVICE_CHARGE")
+          loan.serviceChargePaid = Math.max(0, (loan.serviceChargePaid || 0) - p.amount);
+        if (p.type === "RENEWAL") loan.renewalPaid = Math.max(0, (loan.renewalPaid || 0) - p.amount);
+        if (p.type === "ADVANCE") {
+          loan.advancePaid = (loan.advancePaid || 0) - p.amount;
+          advanceReverse -= p.amount;
+        }
+        if (p.type === "ORGANIZATION") {
+          await Aggregation.findOneAndDelete(
+            {
+              organizationId: loan.organizationId,
+              memberId: loan.userId,
+              type: "MISCELLANEOUS",
+              amount: p.amount,
+              date: new Date(latestTimestamp),
+            },
+            { session }
+          );
+        }
       }
 
-      // Remove the history entry
-      loan.renewalHistory.pop();
-    }
+      if (advanceReverse !== 0) {
+        await User.findByIdAndUpdate(
+          loan.userId,
+          { $inc: { advanceBalance: advanceReverse } },
+          { session }
+        );
+      }
 
-    // 5. Reset status
-    loan.status = "ACTIVE";
-    loan.completedAt = undefined;
+      // Roll back matching renewal if present
+      const matchingRenewalIdx = loan.renewalHistory.findIndex(
+        (r) => Math.abs(new Date(r.date).getTime() - latestTimestamp) < 1000
+      );
+      if (matchingRenewalIdx >= 0) {
+        const [removed] = loan.renewalHistory.splice(matchingRenewalIdx, 1);
+        loan.renewalAmount = Math.max(0, (loan.renewalAmount || 0) - (removed.renewalAmount || 0));
+        loan.renewalCount = Math.max(0, (loan.renewalCount || 0) - 1);
+        if (removed.prevDueDate) loan.dueDate = removed.prevDueDate;
+      }
 
-    await loan.save();
+      loan.payments = remaining;
+      loan.balanceAmount = Math.max(0, loan.principalAmount - (loan.principalPaid || 0));
+      loan.status = "ACTIVE";
+      loan.completedAt = undefined;
+      loan.settledSnapshot = undefined;
+      loan.waivedAmount = 0;
+      await loan.save({ session });
 
-    // Notify member about the reversal
-    await Notification.create({
-      senderId: params.adminId,
-      recipientId: loan.userId,
-      title: "Loan Settlement Revised",
-      message: `Your recent loan settlement has been revised by an admin for correction. The loan is now back in ACTIVE status.`,
-      type: "WARNING",
-      isRead: false,
+      await AdminAudit.create(
+        [
+          {
+            adminId: admin.id,
+            organizationId,
+            action: "UNDO_LAST_SETTLEMENT",
+            previousValues: { loanId: loan._id, batch },
+            status: "SUCCESS",
+          },
+        ],
+        { session }
+      );
+
+      return new Date(latestTimestamp);
     });
 
-    const bsDate = adToBs(latestDate);
-    const monthStr = `${NEPALI_MONTHS[bsDate.month - 1]} ${bsDate.year}`;
-    await reconcileMonthlyTotals(loan.organizationId.toString(), monthStr).catch(console.error);
+    const bs = adToBs(affectedDate);
+    if (bs.monthName && bs.year) {
+      await reconcileFromMonth(organizationId, `${bs.monthName} ${bs.year}`).catch(console.error);
+    }
 
     revalidatePath("/dashboard/loans");
     return { success: true };
-  } catch (error: any) {
-    return { success: false, error: error.message };
+  } catch (error) {
+    return actionErrorResponse(error);
   }
 }
 
-export async function deleteLoans(params: {
-  loanIds: string[];
-  adminId: string;
-}) {
+/**
+ * CONFIRMED LIVE-DATA SAFETY:
+ * - COMPLETED loans are ARCHIVED (`isArchived: true`), NEVER hard-deleted, preserving historical BankLedger balances!
+ * - PENDING / APPROVED / REJECTED (never-disbursed) loans are cleanly deleted.
+ * - ACTIVE / OVERDUE loans are soft-deleted (`status: "DELETED"`) with full reversal of advance balances & ledger.
+ */
+export async function deleteLoans(params: { loanIds: string[]; adminId?: string }) {
   try {
+    if (!params.loanIds?.length) return { success: false, error: "No loans selected." };
+
     await connectDB();
+    const first = await Loan.findById(params.loanIds[0]).select("organizationId").lean();
+    if (!first) return { success: false, error: "Loan not found." };
 
-    const admin = await User.findById(params.adminId);
-    if (!admin || admin.role !== "ADMIN") throw new Error("Unauthorized");
+    const { user: admin, organizationId } = await requireOrgAdmin(
+      first.organizationId.toString(),
+      { allowSecondary: false, allowDeveloper: false }
+    );
 
-    const loans = await Loan.find({ _id: { $in: params.loanIds } });
-    if (!loans.length) throw new Error("No loans found");
+    let earliestAffectedDate: Date | null = null;
 
-    const now = new Date();
+    await withTransaction(async (session) => {
+      const loans = await Loan.find({
+        _id: { $in: params.loanIds },
+        organizationId: new mongoose.Types.ObjectId(organizationId),
+      }).session(session || null);
 
-    // Categorize loans for removal vs soft-delete
-    // COMPLETED or DELETED loans are PERMANENTLY removed from history
-    // PENDING, APPROVED, or ACTIVE loans are SOFT-DELETED (audit track)
-    const toHardDelete = loans.filter(l => ["COMPLETED", "DELETED"].includes(l.status)).map(l => l._id);
-    const toSoftDelete = loans.filter(l => !["COMPLETED", "DELETED"].includes(l.status)).map(l => l._id);
+      for (const loan of loans) {
+        if (loan.status === "COMPLETED") {
+          // Archive completed loans instead of hard-deleting to keep historical BankLedger intact!
+          loan.isArchived = true;
+          loan.archivedAt = new Date();
+          await loan.save({ session });
+        } else if (loan.status === "PENDING" || loan.status === "APPROVED" || loan.status === "REJECTED") {
+          await Loan.findByIdAndDelete(loan._id, { session });
+        } else if (loan.status === "ACTIVE" || loan.status === "OVERDUE") {
+          // Soft-delete active loan and reverse any advance credits earned on it
+          if (loan.advancePaid && loan.advancePaid !== 0) {
+            await User.findByIdAndUpdate(
+              loan.userId,
+              { $inc: { advanceBalance: -loan.advancePaid } },
+              { session }
+            );
+          }
+          loan.status = "DELETED";
+          loan.deletedAt = new Date();
+          loan.deletedById = new mongoose.Types.ObjectId(admin.id);
+          await loan.save({ session });
 
-    // 1. Permanent Removal
-    let hardCount = 0;
-    if (toHardDelete.length > 0) {
-      const res = await Loan.deleteMany({ _id: { $in: toHardDelete } });
-      hardCount = res.deletedCount;
-    }
-
-    // 2. Soft-Delete
-    let softCount = 0;
-    if (toSoftDelete.length > 0) {
-      await Loan.updateMany(
-        { _id: { $in: toSoftDelete } },
-        {
-          $set: {
-            status: "DELETED",
-            deletedAt: now,
-            deletedById: new mongoose.Types.ObjectId(params.adminId),
-          },
-        }
-      );
-      softCount = toSoftDelete.length;
-
-      // Notify members only for active/pending soft-deletions
-      const notifications = loans
-        .filter(l => toSoftDelete.includes(l._id))
-        .map(loan => ({
-          senderId: params.adminId,
-          recipientId: loan.userId,
-          title: "Loan Record Cancelled",
-          message: `Your loan record of Rs. ${loan.principalAmount} has been removed by an admin.`,
-          type: "WARNING",
-          isRead: false,
-        }));
-      if (notifications.length) await Notification.insertMany(notifications);
-    }
-
-    const monthsToReconcile = new Set<string>();
-    for (const loan of loans) {
-      if (["ACTIVE", "COMPLETED", "OVERDUE"].includes(loan.status)) {
-        if (loan.activatedAt) {
-          const bsDate = adToBs(loan.activatedAt);
-          monthsToReconcile.add(`${NEPALI_MONTHS[bsDate.month - 1]} ${bsDate.year}`);
-        }
-        if (loan.payments) {
-          for (const p of loan.payments) {
-            if (p.verified && p.date) {
-              const bsDate = adToBs(p.date);
-              monthsToReconcile.add(`${NEPALI_MONTHS[bsDate.month - 1]} ${bsDate.year}`);
+          if (loan.activatedAt) {
+            if (!earliestAffectedDate || loan.activatedAt < earliestAffectedDate) {
+              earliestAffectedDate = loan.activatedAt;
             }
           }
         }
       }
-    }
-    const orgId = loans[0]?.organizationId?.toString();
-    if (orgId) {
-      for (const m of monthsToReconcile) {
-        await reconcileMonthlyTotals(orgId, m).catch(console.error);
+
+      await AdminAudit.create(
+        [
+          {
+            adminId: admin.id,
+            organizationId,
+            action: "ARCHIVE_OR_DELETE_LOANS",
+            previousValues: { loanIds: params.loanIds },
+            status: "SUCCESS",
+          },
+        ],
+        { session }
+      );
+    });
+
+    if (earliestAffectedDate) {
+      const bs = adToBs(earliestAffectedDate);
+      if (bs.monthName && bs.year) {
+        await reconcileFromMonth(organizationId, `${bs.monthName} ${bs.year}`).catch(console.error);
       }
     }
 
     revalidatePath("/dashboard/loans");
-
-    let message = "";
-    if (hardCount > 0 && softCount > 0) message = `${hardCount} archived record(s) removed and ${softCount} active record(s) soft-deleted.`;
-    else if (hardCount > 0) message = `${hardCount} historical record(s) permanently removed.`;
-    else message = `${softCount} loan record(s) soft-deleted for audit logging.`;
-
-    return { success: true, count: hardCount + softCount, message };
-  } catch (error: any) {
-    return { success: false, error: error.message };
+    return { success: true };
+  } catch (error) {
+    return actionErrorResponse(error);
   }
 }
 
-export async function clearLoanHistory(organizationId: string, adminId: string) {
+/**
+ * Safely ARCHIVES completed/rejected/deleted loans from the History tab without
+ * erasing historical BankLedger records!
+ */
+export async function clearLoanHistory(organizationId: string, _ignoredAdminId?: string) {
   try {
+    const { user: admin, organizationId: scopedOrgId } = await requireOrgAdmin(organizationId, {
+      allowSecondary: false,
+      allowDeveloper: false,
+    });
     await connectDB();
 
-    const admin = await User.findById(adminId);
-    if (!admin || admin.role !== "ADMIN") throw new Error("Unauthorized");
+    const res = await Loan.updateMany(
+      {
+        organizationId: new mongoose.Types.ObjectId(scopedOrgId),
+        status: { $in: ["COMPLETED", "REJECTED", "DELETED"] },
+        isArchived: { $ne: true },
+      },
+      { $set: { isArchived: true, archivedAt: new Date() } }
+    );
 
-    const result = await Loan.deleteMany({
-      organizationId: new mongoose.Types.ObjectId(organizationId),
-      status: { $in: ["COMPLETED", "DELETED"] }
+    await AdminAudit.create({
+      adminId: admin.id,
+      organizationId: scopedOrgId,
+      action: "ARCHIVE_LOAN_HISTORY",
+      newValues: { archivedCount: res.modifiedCount },
+      status: "SUCCESS",
     });
 
-    const org = await Organization.findById(organizationId);
-    if (org && org.financials && org.financials.initialOpeningMonth) {
-      const baselineMonthStr = `${org.financials.initialOpeningMonth} ${org.financials.initialOpeningYear}`;
-      await reconcileMonthlyTotals(organizationId, baselineMonthStr).catch(console.error);
-    }
-
     revalidatePath("/dashboard/loans");
-    return { success: true, count: result.deletedCount };
-  } catch (error: any) {
-    return { success: false, error: error.message };
+    return { success: true as const, archivedCount: res.modifiedCount };
+  } catch (error) {
+    return actionErrorResponse(error);
   }
 }
 
-
-
-export async function getFinancialHealth(organizationId: string, month?: string, year?: number) {
+export async function getFinancialHealth(
+  organizationId: string,
+  month?: string,
+  year?: number
+) {
   try {
-    await connectDB();
-
-    // Determine the exact point-in-time date (End of selected Nepali month or Now)
-    let calculationDate = new Date();
-    if (month && year) {
-      const { month: mIdx } = parseNepaliMonth(`${month} ${year}`);
-      const endOfMonth = getNepaliMonthEndAd(year, mIdx);
-
-      const now = new Date();
-      // If the selected month is in the future or is the current month, 
-      // we cap at 'now' to show live real-time accruals.
-      // For past months, we use the end of that month for historical auditing.
-      calculationDate = endOfMonth.getTime() > now.getTime() ? now : endOfMonth;
+    const actor = await requireSession();
+    if (actor.role !== "DEVELOPER" && actor.organizationId !== organizationId) {
+      return { success: false, error: "Forbidden: Cross-organization access denied." };
     }
 
-    // 1. Reconstruct Active Loan Portfolio as of calculationDate
-    const loansQuery = await Loan.find({
-      organizationId,
-      activatedAt: { $lte: calculationDate },
-      status: { $ne: "DELETED" }
-    }).lean();
+    await connectDB();
+    const orgObjId = new mongoose.Types.ObjectId(organizationId);
+
+    let calculationDate = new Date();
+    let targetMonthStr = "";
+
+    if (month && year) {
+      const parsed = parseNepaliMonth(`${month} ${year}`);
+      if (parsed.valid) {
+        targetMonthStr = parsed.normalized;
+        calculationDate = getNepaliMonthEndAd(parsed.year, parsed.month);
+        if (calculationDate.getTime() > Date.now()) {
+          calculationDate = new Date();
+        }
+      }
+    }
+    if (!targetMonthStr) {
+      const bs = adToBs(calculationDate);
+      targetMonthStr = `${bs.monthName} ${bs.year}`;
+    }
+
+    const [org, activeLoans, loanAgg, depositAgg, pendingApprovalsCount, ledgerData] =
+      await Promise.all([
+        Organization.findById(orgObjId).select("config financials rateHistory").lean(),
+        Loan.find({
+          organizationId: orgObjId,
+          status: { $in: ["ACTIVE", "COMPLETED", "OVERDUE"] },
+          activatedAt: { $lte: calculationDate },
+        })
+          .select(
+            "principalAmount balanceAmount interestRate penaltyRate serviceChargeAmount renewalAmount renewalCount status activatedAt dueDate completedAt deletedAt payments renewalHistory"
+          )
+          .lean(),
+        // FIXED: Exclude DELETED/REJECTED loans and unverified payments!
+        Loan.aggregate([
+          { $match: { organizationId: orgObjId, status: { $nin: ["DELETED", "REJECTED"] } } },
+          { $unwind: "$payments" },
+          {
+            $match: {
+              "payments.verified": true,
+              "payments.date": { $lte: calculationDate },
+            },
+          },
+          {
+            $group: {
+              _id: null,
+              totalInterest: {
+                $sum: {
+                  $cond: [{ $in: ["$payments.type", ["INTEREST", "PENALTY"]] }, "$payments.amount", 0],
+                },
+              },
+              totalFees: {
+                $sum: {
+                  $cond: [
+                    { $in: ["$payments.type", ["SERVICE_CHARGE", "RENEWAL"]] },
+                    "$payments.amount",
+                    0,
+                  ],
+                },
+              },
+              totalAdvances: {
+                $sum: { $cond: [{ $eq: ["$payments.type", "ADVANCE"] }, "$payments.amount", 0] },
+              },
+            },
+          },
+        ]),
+        Deposit.aggregate([
+          {
+            $match: {
+              organizationId: orgObjId,
+              status: "APPROVED",
+              depositDate: { $lte: calculationDate },
+            },
+          },
+          {
+            $group: {
+              _id: null,
+              totalAdvancedPayment: { $sum: { $ifNull: ["$advancedPayment", 0] } },
+              totalCreditUsed: { $sum: { $ifNull: ["$creditUsed", 0] } },
+            },
+          },
+        ]),
+        // FIXED: Accurate org-wide pending approval count!
+        Loan.countDocuments({
+          organizationId: orgObjId,
+          status: { $in: ["PENDING", "APPROVED"] },
+        }),
+        // FIXED: O(1) fast ledger read (zero write-on-read cascade!)
+        getBankLedgerFast(organizationId, targetMonthStr),
+      ]);
+
+    if (!org) return { success: false, error: "Organization not found." };
+    const renewalPeriod = org.config?.renewalPeriod || DEFAULT_LOAN_PERIOD_DAYS;
+    const rateHistory = org.rateHistory || [];
 
     let totalActivePrincipalOutstanding = 0;
     let totalAccruedInterestActive = 0;
     let totalOutstandingFeesActive = 0;
 
-    loansQuery.forEach((loan: any) => {
-      const stats = calculateLoanStats(loan, calculationDate);
-      totalActivePrincipalOutstanding += (stats.principalOutstanding || 0);
-      totalAccruedInterestActive += ((stats.unpaidBaseInterest || 0) + (stats.unpaidPenaltyInterest || 0));
-      totalOutstandingFeesActive += ((stats.unpaidSC || 0) + (stats.unpaidRenewal || 0));
-    });
+    for (const loan of activeLoans) {
+      const stats = calculateLoanStats(loan, calculationDate, {
+        defaultRenewalPeriod: renewalPeriod,
+        rateHistory,
+      });
+      if (stats.principalOutstanding > 0 || stats.outstandingAmount > 0) {
+        totalActivePrincipalOutstanding += stats.principalOutstanding;
+        totalAccruedInterestActive += stats.unpaidBaseInterest + stats.unpaidPenaltyInterest;
+        totalOutstandingFeesActive += stats.unpaidSC + stats.unpaidRenewal;
+      }
+    }
 
-    // 2. Global Financial Aggregates
-    const [loanAgg, depositAgg] = await Promise.all([
-      Loan.aggregate([
-        { $match: { organizationId: new mongoose.Types.ObjectId(organizationId), activatedAt: { $lte: calculationDate } } },
-        { $unwind: "$payments" },
-        { $match: { "payments.date": { $lte: calculationDate }, "payments.verified": true } },
-        {
-          $group: {
-            _id: null,
-            totalInterest: { $sum: { $cond: [{ $eq: ["$payments.type", "INTEREST"] }, "$payments.amount", 0] } },
-            totalPenalty: { $sum: { $cond: [{ $eq: ["$payments.type", "PENALTY"] }, "$payments.amount", 0] } },
-            totalFees: { $sum: { $cond: [{ $or: [{ $eq: ["$payments.type", "SERVICE_CHARGE"] }, { $eq: ["$payments.type", "RENEWAL"] }] }, "$payments.amount", 0] } },
-            totalAdvances: { $sum: { $cond: [{ $eq: ["$payments.type", "ADVANCE"] }, "$payments.amount", 0] } }
-          }
-        }
-      ]),
-      Deposit.aggregate([
-        { $match: { organizationId: new mongoose.Types.ObjectId(organizationId), depositDate: { $lte: calculationDate }, status: "APPROVED" } },
-        {
-          $group: {
-            _id: null,
-            totalAdvancedPayment: { $sum: "$advancedPayment" },
-            totalCreditUsed: { $sum: "$creditUsed" }
-          }
-        }
-      ])
-    ]);
-
+    const totalInterestPaidGlobal = loanAgg[0]?.totalInterest || 0;
     const totalFeesPaidGlobal = loanAgg[0]?.totalFees || 0;
-    const totalInterestPaidGlobal = (loanAgg[0]?.totalInterest || 0) + (loanAgg[0]?.totalPenalty || 0);
+    const totalAdvancePool =
+      (loanAgg[0]?.totalAdvances || 0) +
+      (depositAgg[0]?.totalAdvancedPayment || 0) -
+      (depositAgg[0]?.totalCreditUsed || 0);
 
-    // Total Advance Pool = (Loan Advances + Deposit Advances) - (Deposit Credits Used)
-    // Note: Manual Aggregation Advances are already recorded as Deposit records of type "ADVANCE"
-    // and thus are included in depositAgg[0].totalAdvancedPayment, so we exclude manualAgg to prevent double counting.
-    const totalAdvancePool = (loanAgg[0]?.totalAdvances || 0) + (depositAgg[0]?.totalAdvancedPayment || 0) - (depositAgg[0]?.totalCreditUsed || 0);
-
-    const org = await Organization.findById(organizationId);
-    if (!org) throw new Error("Organization not found");
-
-    // Reconcile/fetch ledger to get actual real-time cash position (available balance)
-    let targetMonthStr = "";
-    if (month && year) {
-      targetMonthStr = `${month} ${year}`;
-    } else {
-      const bsDateNow = adToBs(calculationDate);
-      targetMonthStr = `${bsDateNow.monthName} ${bsDateNow.year}`;
-    }
-
-    const ledgerRes = await getBankLedger(organizationId, targetMonthStr);
-    const ledgerClosingBalance = ledgerRes.success && ledgerRes.data ? ledgerRes.data.closingBalance : 0;
-
-    let availableBalance = 0;
-    let initialFunds = 0;
-
-    if (ledgerRes.success && ledgerRes.data) {
-      availableBalance = ledgerClosingBalance;
-      const totalWorkingCapital = availableBalance + totalActivePrincipalOutstanding;
-      initialFunds = Math.max(totalWorkingCapital, org.financials?.initialOpeningBalance || 0, 1);
-    } else {
-      const fallbackInitialFunds = (
-        (org.financials?.initialMonthlyCollection || 0) +
-        (org.financials?.initialNav || 0) +
-        (org.financials?.initialBankInterest || 0)
-      );
-      availableBalance = fallbackInitialFunds - totalActivePrincipalOutstanding;
-      initialFunds = Math.max(fallbackInitialFunds, 1);
-    }
+    const availableBalance = ledgerData?.closingBalance || 0;
+    const totalWorkingCapital = availableBalance + totalActivePrincipalOutstanding;
+    const initialFunds = Math.max(
+      totalWorkingCapital,
+      org.financials?.initialOpeningBalance || 0,
+      1
+    );
 
     return {
       success: true,
@@ -981,243 +1149,166 @@ export async function getFinancialHealth(organizationId: string, month?: string,
         totalAccruedInterestActive: Math.ceil(totalAccruedInterestActive),
         totalOutstandingFeesActive: Math.ceil(totalOutstandingFeesActive),
         totalAdvancePaidActive: Math.ceil(totalAdvancePool),
-        pendingApprovalsCount: loansQuery.filter(l => ["PENDING", "APPROVED"].includes(l.status)).length,
+        pendingApprovalsCount,
         config: {
-          showLiquidityWarning: org.config?.showLiquidityWarning,
-          liquidityReservePercentage: org.config?.liquidityReservePercentage
+          interestRate: org.config?.interestRate ?? 12,
+          penaltyRate: org.config?.penaltyRate ?? 20,
+          renewalPeriod,
+          serviceChargeRate: org.config?.serviceChargeRate ?? 0.5,
+          renewalChargeRate: org.config?.renewalChargeRate ?? 0.5,
+          showLiquidityWarning: Boolean(org.config?.showLiquidityWarning),
+          liquidityReservePercentage: org.config?.liquidityReservePercentage ?? 10,
         },
-        asOf: calculationDate.toISOString()
-      }
+        rateHistory: JSON.parse(JSON.stringify(rateHistory)),
+        asOf: calculationDate.toISOString(),
+      },
     };
-  } catch (error: any) {
-    return { success: false, error: error.message };
+  } catch (error) {
+    return actionErrorResponse(error);
   }
 }
 
-/**
- * Fetches chronological audit logs for financial collections
- */
 export async function getFinancialAuditLogs(organizationId: string) {
   try {
+    await requireOrgAdmin(organizationId, {
+      allowSecondary: true,
+      allowDeveloper: true,
+      verifyActive: false,
+    });
     await connectDB();
 
+    const orgObjId = new mongoose.Types.ObjectId(organizationId);
     const [loans, deposits, ledgers] = await Promise.all([
-      Loan.find({
-        organizationId: new mongoose.Types.ObjectId(organizationId)
-      })
-        .populate("userId", "name accountNumber profileImage")
+      Loan.find({ organizationId: orgObjId, status: { $nin: ["DELETED", "REJECTED"] } })
+        .select("userId principalAmount payments")
+        .populate("userId", "name accountNumber")
+        .sort({ updatedAt: -1 })
+        .limit(300)
         .lean(),
-      Deposit.find({
-        organizationId: new mongoose.Types.ObjectId(organizationId),
-        status: "APPROVED"
-      })
-        .populate("userId", "name accountNumber profileImage")
+      Deposit.find({ organizationId: orgObjId, status: "APPROVED" })
+        .select("userId amount advancedPayment fineApplied creditUsed depositType month depositDate remarks")
+        .populate("userId", "name accountNumber")
+        .sort({ depositDate: -1 })
+        .limit(500)
         .lean(),
-      BankLedger.find({
-        organizationId: new mongoose.Types.ObjectId(organizationId)
-      }).lean()
+      BankLedger.find({ organizationId: orgObjId })
+        .select("month bankInterest bankCharges totalExpenditure updatedAt")
+        .sort({ createdAt: -1 })
+        .limit(60)
+        .lean(),
     ]);
 
-    const allLogs: any[] = [];
+    const logs: Array<Record<string, unknown>> = [];
 
-    // Add Loan-based transactions
-    loans.forEach((loan: any) => {
-      // 1. Inflows: Payments recorded against the loan
-      if (loan.payments && loan.payments.length > 0) {
-        loan.payments.forEach((payment: any) => {
-          const isCreditEarn = payment.type === "ADVANCE";
-          const isCreditUse = payment.proof?.includes("Paid via Advance");
-
-          allLogs.push({
-            date: payment.date,
-            amount: payment.amount,
-            type: payment.type,
-            isCreditEarn,
-            isCreditUse,
-            method: payment.proof || "Standard",
-            userName: loan.userId?.name || "Unknown",
-            userImage: loan.userId?.profileImage,
-            accountNumber: loan.userId?.accountNumber || "N/A",
-            referenceId: loan._id,
-            source: "LOAN_REPAYMENT"
-          });
+    for (const loan of loans) {
+      const u = loan.userId as unknown as { name?: string; accountNumber?: string } | null;
+      for (const p of loan.payments || []) {
+        if (!p.verified) continue;
+        logs.push({
+          date: p.date,
+          memberName: u?.name || "Unknown",
+          accountNumber: u?.accountNumber || "N/A",
+          type: p.type,
+          amount: p.amount,
+          source: "LOAN",
+          remarks: `Loan payment (${p.type})`,
         });
       }
+    }
 
-      // 2. Outflows: Principal disbursement (if recorded)
-      if (loan.activatedAt && loan.isOutflowRecorded !== false && ["ACTIVE", "COMPLETED", "OVERDUE"].includes(loan.status)) {
-        allLogs.push({
-          date: loan.activatedAt,
-          amount: -loan.principalAmount,
-          type: "DISBURSEMENT",
-          isCreditEarn: false,
-          isCreditUse: false,
-          method: "Cash/Bank Transfer",
-          userName: loan.userId?.name || "Unknown",
-          userImage: loan.userId?.profileImage,
-          accountNumber: loan.userId?.accountNumber || "N/A",
-          referenceId: loan._id,
-          source: "LOAN_OUTFLOW"
+    for (const dep of deposits) {
+      const u = dep.userId as unknown as { name?: string; accountNumber?: string } | null;
+      const netAmount =
+        (dep.amount || 0) + (dep.advancedPayment || 0) + (dep.fineApplied || 0) - (dep.creditUsed || 0);
+      logs.push({
+        date: dep.depositDate,
+        memberName: u?.name || "Unknown",
+        accountNumber: u?.accountNumber || "N/A",
+        type: dep.depositType,
+        amount: netAmount,
+        source: "DEPOSIT",
+        remarks: dep.remarks || dep.month,
+      });
+    }
+
+    for (const l of ledgers) {
+      if (l.bankInterest > 0) {
+        logs.push({
+          date: l.updatedAt,
+          memberName: "Bank Statement",
+          accountNumber: "BANK",
+          type: "BANK_INTEREST",
+          amount: l.bankInterest,
+          source: "LEDGER",
+          remarks: l.month,
         });
       }
-    });
+    }
 
-    // Add Deposit-based transactions (Total Inflows)
-    deposits.forEach((dep: any) => {
-      const totalDepositAmount = (dep.amount || 0) + (dep.advancedPayment || 0);
-      if (totalDepositAmount > 0) {
-        allLogs.push({
-          date: dep.depositDate || dep.createdAt,
-          amount: totalDepositAmount,
-          type: dep.depositType || "DEPOSIT",
-          isCreditEarn: dep.advancedPayment > 0,
-          isCreditUse: dep.creditUsed > 0,
-          method: dep.proof || "Standard",
-          userName: dep.userId?.name || "Unknown",
-          userImage: dep.userId?.profileImage,
-          accountNumber: dep.userId?.accountNumber || "N/A",
-          referenceId: dep._id,
-          source: "COLLECTION"
-        });
-      }
-    });
-
-    // Add Bank Ledger entries
-    ledgers.forEach((ledger: any) => {
-      try {
-        const target = parseNepaliMonth(ledger.month);
-        const days = getDaysInMonth(target.year, target.month);
-        const ledgerDate = bsToAd(target.year, target.month, days);
-
-        if (ledger.bankInterest > 0) {
-          allLogs.push({
-            date: ledgerDate,
-            amount: ledger.bankInterest,
-            type: "BANK_INTEREST",
-            isCreditEarn: false,
-            isCreditUse: false,
-            method: "Bank Credit",
-            userName: "Institutional (Bank)",
-            accountNumber: ledger.month,
-            referenceId: ledger._id,
-            source: "BANK_LEDGER"
-          });
-        }
-
-        if (ledger.bankCharges > 0) {
-          allLogs.push({
-            date: ledgerDate,
-            amount: -ledger.bankCharges,
-            type: "BANK_CHARGES",
-            isCreditEarn: false,
-            isCreditUse: false,
-            method: "Bank Debit",
-            userName: "Institutional (Bank)",
-            accountNumber: ledger.month,
-            referenceId: ledger._id,
-            source: "BANK_LEDGER"
-          });
-        }
-
-        if (ledger.totalExpenditure > 0) {
-          allLogs.push({
-            date: ledgerDate,
-            amount: -ledger.totalExpenditure,
-            type: "EXPENDITURE",
-            isCreditEarn: false,
-            isCreditUse: false,
-            method: "Operational Outflow",
-            userName: "Organization",
-            accountNumber: ledger.month,
-            referenceId: ledger._id,
-            source: "BANK_LEDGER"
-          });
-        }
-      } catch (e) {
-        // Skip invalid months
-      }
-    });
-
-    // Sort all logs by date descending
-    allLogs.sort((a: any, b: any) => new Date(b.date).getTime() - new Date(a.date).getTime());
-
-    // Fetch Current Global Advance Balances
-    const userBalances = await User.find({
-      organizationId: new mongoose.Types.ObjectId(organizationId),
-      advanceBalance: { $gt: 0 },
-      isActive: true
-    })
-      .select("name accountNumber advanceBalance profileImage")
-      .lean();
-
-    return {
-      success: true,
-      data: JSON.parse(JSON.stringify(allLogs)),
-      userBalances: JSON.parse(JSON.stringify(userBalances))
-    };
-  } catch (error: any) {
-    return { success: false, error: error.message };
+    logs.sort((a, b) => new Date(String(b.date)).getTime() - new Date(String(a.date)).getTime());
+    return { success: true, data: JSON.parse(JSON.stringify(logs)) };
+  } catch (error) {
+    return actionErrorResponse(error);
   }
 }
 
 export async function submitLoanRepaymentRequest(params: {
   loanId: string;
-  userId: string;
   amount: number;
-  proof: string;
-  remarks?: string;
+  proof?: string;
+  type?: LoanPaymentType;
 }) {
   try {
     await connectDB();
     const loan = await Loan.findById(params.loanId);
-    if (!loan) throw new Error("Loan not found");
+    if (!loan) return { success: false, error: "Loan not found." };
+
+    const { actor } = await requireMemberAccess(loan.userId.toString(), {
+      allowFamilySwitch: true,
+      verifyActive: true,
+    });
+
     if (loan.status !== "ACTIVE" && loan.status !== "OVERDUE") {
-      throw new Error("Can only submit repayment for active or overdue loans");
+      return { success: false, error: "Repayments can only be submitted for active or overdue loans." };
     }
 
     const amount = Number(params.amount);
-    if (isNaN(amount) || amount <= 0) {
-      throw new Error("Amount must be greater than zero");
+    if (!Number.isFinite(amount) || amount <= 0) {
+      return { success: false, error: "Repayment amount must be greater than zero." };
+    }
+
+    let proofUrl = params.proof || "";
+    if (proofUrl.startsWith("data:image/")) {
+      proofUrl = await uploadDataUriToCloudinary(proofUrl, {
+        organizationId: loan.organizationId.toString(),
+        category: "proofs",
+      });
     }
 
     loan.payments.push({
       date: new Date(),
       amount,
-      type: "PRINCIPAL",
-      proof: params.proof,
+      type: params.type || "PRINCIPAL",
+      proof: proofUrl,
       verified: false,
     });
-
     await loan.save();
 
-    // Create Notification for Admin Committee
-    const admins = await User.find({
+    await Notification.create({
       organizationId: loan.organizationId,
-      role: "ADMIN"
+      senderId: new mongoose.Types.ObjectId(actor.id),
+      targetRole: "ADMIN",
+      relatedId: loan._id,
+      title: "Loan Repayment Proof Submitted",
+      message: `${actor.name} submitted a loan repayment of Rs. ${amount.toLocaleString()} awaiting verification.`,
+      type: "INFO",
+      isRead: false,
     });
 
-    const user = await User.findById(params.userId);
-    const userName = user ? user.name : "A member";
-
-    const notifications = admins.map(admin => ({
-      senderId: params.userId,
-      recipientId: admin._id,
-      relatedId: loan._id,
-      title: "Loan Payment Submission",
-      message: `${userName} has submitted Rs. ${amount} as loan repayment. Verification proof uploaded.`,
-      type: "INFO",
-      isRead: false
-    }));
-
-    await Notification.insertMany(notifications);
-
     revalidatePath("/dashboard/loans");
-    revalidatePath("/dashboard", "layout");
-
+    revalidatePath("/dashboard");
     return { success: true };
-  } catch (error: any) {
-    console.error("[SUBMIT_LOAN_REPAYMENT_REQUEST_ERROR]:", error);
-    return { success: false, error: error.message };
+  } catch (error) {
+    return actionErrorResponse(error);
   }
 }
-

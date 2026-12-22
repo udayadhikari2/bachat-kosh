@@ -10,12 +10,12 @@ export default async function DashboardLayout({
 }) {
   const session = await getServerSession(authOptions);
 
-  if (!session) {
+  if (!session || !session.user) {
     redirect("/login");
   }
 
   return (
-    <DashboardShell user={session.user}>
+    <DashboardShell user={session.user as Record<string, unknown>}>
       {children}
     </DashboardShell>
   );

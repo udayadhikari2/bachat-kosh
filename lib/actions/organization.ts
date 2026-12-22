@@ -1,139 +1,205 @@
 "use server";
 
+import bcrypt from "bcryptjs";
+import { revalidatePath } from "next/cache";
 import connectDB from "@/lib/db";
 import Organization from "@/lib/models/Organization";
-import { revalidatePath } from "next/cache";
+import User from "@/lib/models/User";
+import Deposit from "@/lib/models/Deposit";
+import Loan from "@/lib/models/Loan";
+import {
+  requireDeveloper,
+  requireOrgAdmin,
+  requireSession,
+  actionErrorResponse,
+} from "@/lib/auth/guards";
+import { uploadValidatedImage } from "@/lib/services/storage";
 
-export async function createOrganization(formData: any) {
+const parseNum = (val: FormDataEntryValue | null, fallback: number): number => {
+  if (val === null || val === "") return fallback;
+  const n = Number(val);
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
+};
+
+export async function createOrganization(formData: FormData) {
   try {
+    await requireDeveloper();
     await connectDB();
-    
-    const name = formData.get("name");
-    const bankName = formData.get("bankName");
-    const accountNo = formData.get("accountNo");
-    const accountName = formData.get("accountName");
-    const depositAmount = Number(formData.get("depositAmount") || 1000);
-    const lateFee = Number(formData.get("lateFee") || 30);
-    const interestRate = Number(formData.get("interestRate") || 12);
-    const penaltyRate = Number(formData.get("penaltyRate") || 20);
-    
-    // Handle Bank QR
-    const bankQrFile = formData.get("bankQr");
-    let bankQr = "";
-    if (bankQrFile && bankQrFile.size > 0) {
-      const bytes = await bankQrFile.arrayBuffer();
-      const buffer = Buffer.from(bytes);
-      bankQr = `data:${bankQrFile.type};base64,${buffer.toString("base64")}`;
+
+    const name = String(formData.get("name") || "").trim();
+    const bankName = String(formData.get("bankName") || "").trim();
+    const accountNo = String(formData.get("accountNo") || "").trim();
+    const accountName = String(formData.get("accountName") || "").trim();
+
+    if (!name || !bankName || !accountNo || !accountName) {
+      return { success: false, error: "Organization name and bank details are required." };
     }
+
+    const bankQrFile = formData.get("bankQr") as File | null;
+    const bankQr =
+      bankQrFile && bankQrFile instanceof File && bankQrFile.size > 0
+        ? (await uploadValidatedImage(bankQrFile, { category: "qr" })) || ""
+        : "";
 
     const newOrg = await Organization.create({
       name,
-      bankDetails: {
-        bankName,
-        accountNo,
-        accountName,
-      },
+      bankDetails: { bankName, accountNo, accountName },
       bankQr,
       config: {
-        monthlyDepositAmount: depositAmount,
-        lateFee,
-        interestRate,
-        penaltyRate,
-        deadlineDay: 30, // Default to end of month
-        showLiquidityWarning: formData.get("showLiquidityWarning") === "on",
-        liquidityReservePercentage: Number(formData.get("liquidityReservePercentage") || 10),
+        monthlyDepositAmount: parseNum(formData.get("depositAmount"), 1000),
+        lateFee: parseNum(formData.get("lateFee"), 30),
+        interestRate: parseNum(formData.get("interestRate"), 12),
+        penaltyRate: parseNum(formData.get("penaltyRate"), 20),
+        deadlineDay: parseNum(formData.get("deadlineDay"), 30),
+        renewalPeriod: parseNum(formData.get("renewalPeriod"), 180),
+        serviceChargeRate: parseNum(formData.get("serviceChargeRate"), 0.5),
+        renewalChargeRate: parseNum(formData.get("renewalChargeRate"), 0.5),
+        showLiquidityWarning:
+          formData.get("showLiquidityWarning") === "on" ||
+          formData.get("showLiquidityWarning") === "true",
+        liquidityReservePercentage: parseNum(formData.get("liquidityReservePercentage"), 10),
       },
       isActive: true,
     });
 
     revalidatePath("/dashboard/organizations");
     return { success: true, data: JSON.parse(JSON.stringify(newOrg)) };
-  } catch (error: any) {
-    return { success: false, error: error.message };
+  } catch (error) {
+    return actionErrorResponse(error);
   }
 }
 
 export async function getOrganizations() {
   try {
+    await requireDeveloper(false);
     await connectDB();
-    const orgs = await Organization.find({}).sort({ createdAt: -1 });
+    const orgs = await Organization.find({}).sort({ createdAt: -1 }).lean();
     return { success: true, data: JSON.parse(JSON.stringify(orgs)) };
-  } catch (error: any) {
-    return { success: false, error: error.message };
+  } catch (error) {
+    return actionErrorResponse(error);
   }
 }
 
-export async function updateOrganization(id: string, formData: any) {
+export async function updateOrganization(id: string, formData: FormData) {
   try {
+    // Allowed for DEVELOPER or Primary ADMIN of that organization
+    await requireOrgAdmin(id, { allowSecondary: false, allowDeveloper: true });
     await connectDB();
-    
-    const updates: any = {
-      name: formData.get("name"),
-      bankDetails: {
-        bankName: formData.get("bankName"),
-        accountNo: formData.get("accountNo"),
-        accountName: formData.get("accountName"),
-      },
-      config: {
-        monthlyDepositAmount: Number(formData.get("depositAmount") || 1000),
-        lateFee: Number(formData.get("lateFee") || 30),
-        interestRate: Number(formData.get("interestRate") || 12),
-        penaltyRate: Number(formData.get("penaltyRate") || 20),
-        deadlineDay: 30,
-        showLiquidityWarning: formData.get("showLiquidityWarning") === "on",
-        liquidityReservePercentage: Number(formData.get("liquidityReservePercentage") || 10),
-      }
+
+    const existing = await Organization.findById(id);
+    if (!existing) return { success: false, error: "Organization not found" };
+
+    // Use dot-notation $set so existing renewalPeriod, serviceChargeRate, renewalChargeRate & financials are NEVER wiped!
+    const setFields: Record<string, unknown> = {
+      name: String(formData.get("name") || existing.name).trim(),
+      "bankDetails.bankName": String(
+        formData.get("bankName") || existing.bankDetails.bankName
+      ).trim(),
+      "bankDetails.accountNo": String(
+        formData.get("accountNo") || existing.bankDetails.accountNo
+      ).trim(),
+      "bankDetails.accountName": String(
+        formData.get("accountName") || existing.bankDetails.accountName
+      ).trim(),
+      "config.monthlyDepositAmount": parseNum(
+        formData.get("depositAmount"),
+        existing.config.monthlyDepositAmount
+      ),
+      "config.lateFee": parseNum(formData.get("lateFee"), existing.config.lateFee),
+      "config.interestRate": parseNum(formData.get("interestRate"), existing.config.interestRate),
+      "config.penaltyRate": parseNum(formData.get("penaltyRate"), existing.config.penaltyRate),
+      "config.renewalPeriod": parseNum(
+        formData.get("renewalPeriod"),
+        existing.config.renewalPeriod ?? 180
+      ),
+      "config.serviceChargeRate": parseNum(
+        formData.get("serviceChargeRate"),
+        existing.config.serviceChargeRate ?? 0.5
+      ),
+      "config.renewalChargeRate": parseNum(
+        formData.get("renewalChargeRate"),
+        existing.config.renewalChargeRate ?? 0.5
+      ),
+      "config.showLiquidityWarning":
+        formData.get("showLiquidityWarning") === "on" ||
+        formData.get("showLiquidityWarning") === "true",
+      "config.liquidityReservePercentage": parseNum(
+        formData.get("liquidityReservePercentage"),
+        existing.config.liquidityReservePercentage ?? 10
+      ),
     };
 
-    const bankQrFile = formData.get("bankQr");
-    if (bankQrFile && bankQrFile.size > 0) {
-      const bytes = await bankQrFile.arrayBuffer();
-      const buffer = Buffer.from(bytes);
-      updates.bankQr = `data:${bankQrFile.type};base64,${buffer.toString("base64")}`;
+    const bankQrFile = formData.get("bankQr") as File | null;
+    if (bankQrFile && bankQrFile instanceof File && bankQrFile.size > 0) {
+      const qrUrl = await uploadValidatedImage(bankQrFile, {
+        organizationId: id,
+        category: "qr",
+      });
+      if (qrUrl) setFields.bankQr = qrUrl;
     }
 
-    await Organization.findByIdAndUpdate(id, updates);
+    await Organization.findByIdAndUpdate(id, { $set: setFields });
     revalidatePath("/dashboard/organizations");
+    revalidatePath("/dashboard/settings");
     return { success: true };
-  } catch (error: any) {
-    return { success: false, error: error.message };
+  } catch (error) {
+    return actionErrorResponse(error);
   }
 }
 
 export async function deleteOrganization(id: string) {
   try {
+    await requireDeveloper();
     await connectDB();
+
+    // Prevent accidental deletion of organizations with live financial records
+    const [depCount, loanCount] = await Promise.all([
+      Deposit.countDocuments({ organizationId: id }),
+      Loan.countDocuments({ organizationId: id }),
+    ]);
+
+    if (depCount > 0 || loanCount > 0) {
+      return {
+        success: false,
+        error: `Cannot delete organization with ${depCount} deposits and ${loanCount} loans. Disable the organization instead to preserve audit history.`,
+      };
+    }
+
     await Organization.findByIdAndDelete(id);
     revalidatePath("/dashboard/organizations");
     return { success: true };
-  } catch (error: any) {
-    return { success: false, error: error.message };
+  } catch (error) {
+    return actionErrorResponse(error);
   }
 }
 
 export async function toggleOrganizationStatus(id: string, currentStatus: boolean) {
   try {
+    await requireDeveloper();
     await connectDB();
-    await Organization.findByIdAndUpdate(id, { isActive: !currentStatus });
+    await Organization.findByIdAndUpdate(id, { $set: { isActive: !currentStatus } });
     revalidatePath("/dashboard/organizations");
     return { success: true };
-  } catch (error: any) {
-    return { success: false, error: error.message };
+  } catch (error) {
+    return actionErrorResponse(error);
   }
 }
 
 export async function getOrganization(id: string) {
   try {
+    const actor = await requireSession();
+    if (actor.role !== "DEVELOPER" && actor.organizationId !== id) {
+      return { success: false, error: "Forbidden: Cross-organization access denied." };
+    }
+
     await connectDB();
-    const org = await Organization.findById(id);
-    if (!org) throw new Error("Organization not found");
+    const org = await Organization.findById(id).lean();
+    if (!org) return { success: false, error: "Organization not found" };
     return { success: true, data: JSON.parse(JSON.stringify(org)) };
-  } catch (error: any) {
-    return { success: false, error: error.message };
+  } catch (error) {
+    return actionErrorResponse(error);
   }
 }
-
-// ── Admin Credential Management ───────────────────────────────────────────────
 
 export async function assignOrgAdmin(
   orgId: string,
@@ -142,31 +208,34 @@ export async function assignOrgAdmin(
   password: string
 ) {
   try {
+    await requireDeveloper();
     await connectDB();
-    const bcrypt = (await import("bcryptjs")).default;
-    const User = (await import("@/lib/models/User")).default;
 
     const org = await Organization.findById(orgId);
     if (!org) return { success: false, error: "Organization not found" };
 
-    const hashedPassword = await bcrypt.hash(password, 10);
+    if (!password || password.length < 8) {
+      return { success: false, error: "Password must be at least 8 characters long." };
+    }
+
+    const hashedPassword = await bcrypt.hash(password, 12);
     const emailLower = email.toLowerCase().trim();
 
-    // If org already has an admin, update their credentials
     if (org.adminId) {
-      const updates: any = { name, email: emailLower, password: hashedPassword, updatedAt: new Date() };
-      await User.findByIdAndUpdate(org.adminId, updates);
+      await User.findByIdAndUpdate(org.adminId, {
+        $set: { name: name.trim(), email: emailLower, password: hashedPassword },
+      });
       revalidatePath("/dashboard/organizations");
       return { success: true, updated: true };
     }
 
-    // Check email not already in use
-    const existing = await User.findOne({ email: emailLower });
-    if (existing) return { success: false, error: "Email is already in use by another account" };
+    const existing = await User.findOne({ email: emailLower }).select("_id").lean();
+    if (existing) {
+      return { success: false, error: "Email is already in use by another account" };
+    }
 
-    // Create new ADMIN user linked to this org
     const admin = await User.create({
-      name,
+      name: name.trim(),
       email: emailLower,
       password: hashedPassword,
       role: "ADMIN",
@@ -180,13 +249,11 @@ export async function assignOrgAdmin(
       familyMembers: [],
     });
 
-    // Store admin reference on org
-    await Organization.findByIdAndUpdate(orgId, { adminId: admin._id });
-
+    await Organization.findByIdAndUpdate(orgId, { $set: { adminId: admin._id } });
     revalidatePath("/dashboard/organizations");
     return { success: true, updated: false };
-  } catch (error: any) {
-    return { success: false, error: error.message };
+  } catch (error) {
+    return actionErrorResponse(error);
   }
 }
 
@@ -197,38 +264,44 @@ export async function updateOrgAdminCredentials(
   newPassword?: string
 ) {
   try {
+    await requireDeveloper();
     await connectDB();
-    const bcrypt = (await import("bcryptjs")).default;
-    const User = (await import("@/lib/models/User")).default;
 
     const org = await Organization.findById(orgId);
     if (!org) return { success: false, error: "Organization not found" };
     if (!org.adminId) return { success: false, error: "No admin assigned yet" };
 
-    const updates: any = { updatedAt: new Date() };
-    if (newName) updates.name = newName;
+    const updates: Record<string, unknown> = {};
+    if (newName) updates.name = newName.trim();
     if (newEmail) updates.email = newEmail.toLowerCase().trim();
-    if (newPassword) updates.password = await bcrypt.hash(newPassword, 10);
+    if (newPassword) {
+      if (newPassword.length < 8) {
+        return { success: false, error: "Password must be at least 8 characters long." };
+      }
+      updates.password = await bcrypt.hash(newPassword, 12);
+    }
 
-    await User.findByIdAndUpdate(org.adminId, updates);
+    await User.findByIdAndUpdate(org.adminId, { $set: updates });
     revalidatePath("/dashboard/organizations");
     return { success: true };
-  } catch (error: any) {
-    return { success: false, error: error.message };
+  } catch (error) {
+    return actionErrorResponse(error);
   }
 }
 
 export async function getOrgAdminInfo(orgId: string) {
   try {
+    await requireDeveloper(false);
     await connectDB();
-    const User = (await import("@/lib/models/User")).default;
 
-    const org = await Organization.findById(orgId).lean() as any;
+    const org = (await Organization.findById(orgId).select("adminId").lean()) as {
+      adminId?: string;
+    } | null;
     if (!org || !org.adminId) return { success: true, admin: null };
 
-    const admin = await User.findById(org.adminId).select("name email isActive").lean() as any;
+    const admin = await User.findById(org.adminId).select("name email isActive").lean();
     return { success: true, admin: admin ? JSON.parse(JSON.stringify(admin)) : null };
-  } catch (error: any) {
-    return { success: false, error: error.message, admin: null };
+  } catch (error) {
+    return { ...actionErrorResponse(error), admin: null };
   }
 }

@@ -7,16 +7,22 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "seed": "node scripts/seed.mjs"
+    "test": "vitest run",
+    "seed": "node scripts/seed.mjs",
+    "audit:integrity": "tsx scripts/audit-integrity.ts",
+    "migrate:cloudinary": "tsx scripts/migrate-uploads-to-cloudinary.ts",
+    "db:backup": "tsx scripts/backup-db.ts",
+    "db:restore": "tsx scripts/restore-db.ts"
   },
   "dependencies": {
+    "@tanstack/react-query": "^5.108.9",
     "ad-bs-converter": "^0.5.0",
     "bcryptjs": "^3.0.3",
+    "cloudinary": "^2.12.0",
     "clsx": "^2.1.1",
     "date-fns": "^4.1.0",
     "dotenv": "^17.4.1",
     "framer-motion": "^12.38.0",
-    "html2canvas": "^1.4.1",
     "html2canvas-pro": "^2.0.4",
     "jspdf": "^4.2.1",
     "jspdf-autotable": "^5.0.7",
@@ -30,7 +36,8 @@
     "react-hot-toast": "^2.6.0",
     "recharts": "^3.8.1",
     "tailwind-merge": "^3.5.0",
-    "xlsx": "^0.18.5"
+    "xlsx": "^0.18.5",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@tailwindcss/postcss": "^4",
@@ -40,6 +47,8 @@
     "eslint": "^9",
     "eslint-config-next": "16.2.3",
     "tailwindcss": "^4",
-    "typescript": "^5"
+    "tsx": "^4.23.16",
+    "typescript": "^5",
+    "vitest": "^4.1.12"
   }
 }

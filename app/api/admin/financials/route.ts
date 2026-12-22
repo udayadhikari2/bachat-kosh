@@ -1,86 +1,96 @@
 import { NextResponse } from "next/server";
-import { getServerSession } from "next-auth/next";
 import mongoose from "mongoose";
+import { revalidatePath } from "next/cache";
 import connectDB from "@/lib/db";
 import Organization from "@/lib/models/Organization";
 import AdminAudit from "@/lib/models/AdminAudit";
-import { revalidatePath } from "next/cache";
-import { authOptions } from "@/lib/auth-config";
-import { reconcileMonthlyTotals } from "@/lib/actions/bank-ledger";
+import { requireOrgAdmin, apiErrorResponse } from "@/lib/auth/guards";
+import { reconcileFromMonth } from "@/lib/services/ledger-service";
 
 export async function POST(req: Request) {
   try {
-    const session = await getServerSession(authOptions);
-    if (!session?.user || (session.user as any).role !== "ADMIN") {
-      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-    }
+    const body = await req.json();
+    const { organizationId: requestedOrgId, financials } = body || {};
 
-    const { organizationId, financials } = await req.json();
-    const adminId = (session.user as any).id || "admin-system";
+    // Primary ADMIN only (Secondary Admins cannot alter opening baselines)
+    const { user, organizationId } = await requireOrgAdmin(requestedOrgId, {
+      allowSecondary: false,
+      allowDeveloper: false,
+    });
 
-    if (!organizationId) {
-      return NextResponse.json({ error: "Missing organizationId" }, { status: 400 });
+    if (!financials || typeof financials !== "object") {
+      return NextResponse.json({ success: false, error: "Invalid financials payload" }, { status: 400 });
     }
 
     await connectDB();
 
-    const org = await Organization.findById(new mongoose.Types.ObjectId(String(organizationId)));
+    const org = await Organization.findById(new mongoose.Types.ObjectId(organizationId));
     if (!org) {
-      return NextResponse.json({ error: "Organization not found" }, { status: 404 });
+      return NextResponse.json({ success: false, error: "Organization not found" }, { status: 404 });
     }
 
-    // Log previous values for audit
-    const previousValues = { ...org.financials };
+    // Enforce server-side framework lock
+    if (org.financials?.isFrameworkLocked) {
+      return NextResponse.json(
+        { success: false, error: "Financial baseline framework is locked and cannot be modified." },
+        { status: 403 }
+      );
+    }
 
-    // Atomic write — explicitly cast all values to numbers
+    const previousValues = org.financials ? { ...org.financials } : {};
+
+    const toSafeNum = (val: unknown) => {
+      const n = Number(val);
+      return Number.isFinite(n) && n >= 0 ? n : 0;
+    };
+
     org.financials = {
-      initialMonthlyCollection: Number(financials.initialMonthlyCollection) || 0,
-      initialDelayedFine: Number(financials.initialDelayedFine) || 0,
-      initialServiceCharge: Number(financials.initialServiceCharge) || 0,
-      initialBankInterest: Number(financials.initialBankInterest) || 0,
-      initialLoanInterest: Number(financials.initialLoanInterest) || 0,
-      initialNav: Number(financials.initialNav) || 0,
-      initialMiscellaneous: Number(financials.initialMiscellaneous) || 0,
-      initialBankCharges: Number(financials.initialBankCharges) || 0,
-      initialExpenditure: Number(financials.initialExpenditure) || 0,
-      initialOpeningBalance: Number(financials.initialOpeningBalance) || 0,
-      initialOpeningMonth: financials.initialOpeningMonth || "",
-      initialOpeningYear: Number(financials.initialOpeningYear) || 0,
-      isFrameworkLocked: !!financials.isFrameworkLocked,
+      initialMonthlyCollection: toSafeNum(financials.initialMonthlyCollection),
+      initialDelayedFine: toSafeNum(financials.initialDelayedFine),
+      initialServiceCharge: toSafeNum(financials.initialServiceCharge),
+      initialBankInterest: toSafeNum(financials.initialBankInterest),
+      initialLoanInterest: toSafeNum(financials.initialLoanInterest),
+      initialNav: toSafeNum(financials.initialNav),
+      initialMiscellaneous: toSafeNum(financials.initialMiscellaneous),
+      initialAdvancedPayment: toSafeNum(financials.initialAdvancedPayment),
+      initialBankCharges: toSafeNum(financials.initialBankCharges),
+      initialExpenditure: toSafeNum(financials.initialExpenditure),
+      initialOpeningBalance: Number.isFinite(Number(financials.initialOpeningBalance))
+        ? Number(financials.initialOpeningBalance)
+        : 0,
+      initialOpeningMonth: String(financials.initialOpeningMonth || "").trim(),
+      initialOpeningYear: toSafeNum(financials.initialOpeningYear),
+      isFrameworkLocked: Boolean(financials.isFrameworkLocked),
     };
 
     org.markModified("financials");
     await org.save();
 
-    // Audit log
     await AdminAudit.create({
-      adminId,
+      adminId: user.id,
       organizationId,
       action: "API_FINANCIAL_UPDATE",
       previousValues,
       newValues: org.financials,
-      status: "SUCCESS"
+      status: "SUCCESS",
     });
 
-    // Reconcile baseline month immediately
-    if (financials.initialOpeningMonth && financials.initialOpeningYear) {
-      const baselineMonthStr = `${financials.initialOpeningMonth} ${financials.initialOpeningYear}`;
-      await reconcileMonthlyTotals(organizationId, baselineMonthStr).catch(console.error);
+    if (org.financials.initialOpeningMonth && org.financials.initialOpeningYear) {
+      const baselineMonthStr = `${org.financials.initialOpeningMonth} ${org.financials.initialOpeningYear}`;
+      await reconcileFromMonth(organizationId, baselineMonthStr).catch((err) =>
+        console.error("[FINANCIALS_RECONCILE_WARN]:", err)
+      );
     }
 
-    // Bust caches
-    revalidatePath("/", "layout");
-    revalidatePath("/dashboard", "layout");
-    revalidatePath("/dashboard/external-funds", "layout");
+    revalidatePath("/dashboard/external-funds");
+    revalidatePath("/dashboard/bank-ledger");
 
     return NextResponse.json({
       success: true,
       message: "Ledger baseline committed.",
       saved: org.financials,
     });
-
-  } catch (error: any) {
-    console.error("[API_FINANCIALS_ERROR]:", error);
-    return NextResponse.json({ error: error.message }, { status: 500 });
+  } catch (error) {
+    return apiErrorResponse(error);
   }
 }

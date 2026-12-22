@@ -6,8 +6,8 @@ export interface IAggregation extends Document {
   type: "NAV" | "MISCELLANEOUS" | "ADVANCE";
   memberId?: mongoose.Types.ObjectId;
   amount: number;
-  month: string; // Target Month (e.g., "Baishak 2083")
-  date: Date; // Transaction Date
+  month: string;
+  date: Date;
   remarks?: string;
   createdAt: Date;
   updatedAt: Date;
@@ -36,18 +36,15 @@ const AggregationSchema: Schema = new Schema(
       required: false,
     },
     amount: { type: Number, required: true },
-    month: { type: String, required: true },
+    month: { type: String, required: true, trim: true },
     date: { type: Date, default: Date.now },
     remarks: { type: String },
   },
   { timestamps: true }
 );
 
-// Add index for fast aggregation queries
 AggregationSchema.index({ organizationId: 1, month: 1, type: 1 });
+AggregationSchema.index({ organizationId: 1, date: -1 });
 
-if (mongoose.models.Aggregation) {
-  delete (mongoose.models as any).Aggregation;
-}
-
-export default mongoose.model<IAggregation>("Aggregation", AggregationSchema);
+export default (mongoose.models.Aggregation as mongoose.Model<IAggregation>) ||
+  mongoose.model<IAggregation>("Aggregation", AggregationSchema);

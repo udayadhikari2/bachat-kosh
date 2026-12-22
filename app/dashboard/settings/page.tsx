@@ -1,122 +1,494 @@
 "use client";
 
+import { useEffect, useState } from "react";
 import { useSession } from "next-auth/react";
-import { useRouter } from "next/navigation";
-import { Settings, Shield, User, Lock, Bell, Moon, Globe } from "lucide-react";
+import toast from "react-hot-toast";
+import { User as UserIcon, Lock, Building2, Palette, Save, Loader2, Sun, Moon } from "lucide-react";
 import PageHeader from "@/components/dashboard/PageHeader";
-import { useEffect } from "react";
+import { SyncAllButton } from "@/components/dashboard/SyncAllModal";
+import RateRevisionSection from "@/components/dashboard/RateRevisionSection";
+import { useTheme } from "@/components/providers/ThemeProvider";
+import { changeUserPassword, updateUser } from "@/lib/actions/user";
+import { getOrganization, updateOrganization } from "@/lib/actions/organization";
+import { useInvalidateFinance } from "@/hooks/queries/useDashboardQueries";
 
 export default function SettingsPage() {
-  const { data: session } = useSession();
-  const router = useRouter();
-  const user = session?.user as any;
+  const { data: session, update: updateSession } = useSession();
+  const { theme, setTheme } = useTheme();
+  const invalidateFinance = useInvalidateFinance();
+
+  const user = session?.user as
+    | {
+        id?: string;
+        name?: string;
+        nickname?: string;
+        email?: string;
+        role?: string;
+        organizationId?: string;
+      }
+    | undefined;
+
+  const isPrimaryAdmin = user?.role === "ADMIN";
+  const [activeTab, setActiveTab] = useState<"profile" | "security" | "organization" | "appearance">("profile");
+
+  // Profile state
+  const [name, setName] = useState("");
+  const [nickname, setNickname] = useState("");
+  const [savingProfile, setSavingProfile] = useState(false);
+
+  // Password state
+  const [currentPass, setCurrentPass] = useState("");
+  const [newPass, setNewPass] = useState("");
+  const [confirmPass, setConfirmPass] = useState("");
+  const [savingPass, setSavingPass] = useState(false);
+
+  // Org config state (Primary Admin)
+  const [orgForm, setOrgForm] = useState({
+    name: "",
+    bankName: "",
+    accountNo: "",
+    accountName: "",
+    depositAmount: 1000,
+    lateFee: 30,
+    interestRate: 12,
+    penaltyRate: 20,
+    renewalPeriod: 180,
+    serviceChargeRate: 0.5,
+    renewalChargeRate: 0.5,
+    showLiquidityWarning: false,
+    liquidityReservePercentage: 10,
+  });
+  const [savingOrg, setSavingOrg] = useState(false);
 
   useEffect(() => {
-    if (user && user.role === "USER") {
-      router.replace("/dashboard?tab=settings");
+    if (user) {
+      setName(user.name || "");
+      setNickname(user.nickname || "");
     }
-  }, [user, router]);
+  }, [user]);
+
+  useEffect(() => {
+    if (isPrimaryAdmin && user?.organizationId) {
+      getOrganization(user.organizationId).then((res) => {
+        if (res.success && "data" in res && res.data) {
+          const o = res.data;
+          setOrgForm({
+            name: o.name || "",
+            bankName: o.bankDetails?.bankName || "",
+            accountNo: o.bankDetails?.accountNo || "",
+            accountName: o.bankDetails?.accountName || "",
+            depositAmount: o.config?.monthlyDepositAmount ?? 1000,
+            lateFee: o.config?.lateFee ?? 30,
+            interestRate: o.config?.interestRate ?? 12,
+            penaltyRate: o.config?.penaltyRate ?? 20,
+            renewalPeriod: o.config?.renewalPeriod ?? 180,
+            serviceChargeRate: o.config?.serviceChargeRate ?? 0.5,
+            renewalChargeRate: o.config?.renewalChargeRate ?? 0.5,
+            showLiquidityWarning: Boolean(o.config?.showLiquidityWarning),
+            liquidityReservePercentage: o.config?.liquidityReservePercentage ?? 10,
+          });
+        }
+      });
+    }
+  }, [isPrimaryAdmin, user?.organizationId]);
+
+  const handleSaveProfile = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user?.id) return;
+    setSavingProfile(true);
+    try {
+      const fd = new FormData();
+      fd.append("name", name.trim());
+      fd.append("nickname", nickname.trim());
+      const res = await updateUser(user.id, fd);
+      if (!res.success) {
+        toast.error(res.error || "Failed to update profile");
+        return;
+      }
+      await updateSession();
+      toast.success("Profile updated.");
+    } finally {
+      setSavingProfile(false);
+    }
+  };
+
+  const handleSavePassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user?.id) return;
+    if (newPass.length < 8) {
+      toast.error("New password must be at least 8 characters.");
+      return;
+    }
+    if (newPass !== confirmPass) {
+      toast.error("Passwords do not match.");
+      return;
+    }
+    setSavingPass(true);
+    try {
+      const res = await changeUserPassword(user.id, currentPass, newPass);
+      if (!res.success) {
+        toast.error(res.error || "Failed to update password");
+        return;
+      }
+      setCurrentPass("");
+      setNewPass("");
+      setConfirmPass("");
+      toast.success("Password updated successfully.");
+    } finally {
+      setSavingPass(false);
+    }
+  };
+
+  const handleSaveOrg = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user?.organizationId) return;
+    setSavingOrg(true);
+    try {
+      const fd = new FormData();
+      Object.entries(orgForm).forEach(([k, v]) => fd.append(k, String(v)));
+      const res = await updateOrganization(user.organizationId, fd);
+      if (!res.success) {
+        toast.error(res.error || "Failed to update organization settings");
+        return;
+      }
+      invalidateFinance();
+      toast.success("Organization rules & bank details updated.");
+    } finally {
+      setSavingOrg(false);
+    }
+  };
+
+  const tabs = [
+    { id: "profile", label: "Profile", icon: UserIcon, show: true },
+    { id: "security", label: "Security", icon: Lock, show: true },
+    { id: "organization", label: "Organization Rules", icon: Building2, show: isPrimaryAdmin },
+    { id: "appearance", label: "Appearance", icon: Palette, show: true },
+  ].filter((t) => t.show);
 
   return (
-    <div className="space-y-8 max-w-4xl">
-      <PageHeader 
-        title="Settings" 
-        description="Manage your account preferences, security settings, and organization profile."
-        icon={Settings}
+    <div className="space-y-6">
+      <PageHeader
+        title="Settings"
+        description="Manage your account profile, security credentials, cooperative rules, and appearance."
+        actions={isPrimaryAdmin ? <SyncAllButton /> : undefined}
       />
 
-      <div className="grid grid-cols-1 md:grid-cols-4 gap-8">
-        {/* Navigation Sidebar */}
-        <div className="md:col-span-1 space-y-1">
-          {[
-            { label: "Profile", icon: User, active: true },
-            { label: "Security", icon: Lock },
-            { label: "Organization", icon: Globe, adminOnly: true },
-            { label: "Notifications", icon: Bell },
-            { label: "Appearance", icon: Moon },
-          ].map((item, i) => (
-             (!item.adminOnly || (user?.role === "ADMIN" || user?.role === "DEVELOPER")) && (
-              <button 
-                key={i} 
-                className={`w-full flex items-center px-4 py-3 text-sm font-bold rounded-xl transition-all ${
-                  item.active ? "bg-emerald-500/10 text-emerald-400 ring-1 ring-emerald-500/20 shadow-lg shadow-emerald-500/5" : "text-slate-500 hover:bg-slate-800/50 hover:text-slate-300"
+      <div className="grid grid-cols-1 lg:grid-cols-4 gap-6">
+        <div className="space-y-1">
+          {tabs.map((t) => {
+            const Icon = t.icon;
+            const active = activeTab === t.id;
+            return (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => setActiveTab(t.id as typeof activeTab)}
+                className={`w-full flex items-center gap-3 px-4 py-2.5 rounded-xl text-sm font-medium transition-colors cursor-pointer ${
+                  active
+                    ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300 font-semibold"
+                    : "text-slate-600 dark:text-slate-400 hover:bg-white dark:hover:bg-slate-900"
                 }`}
               >
-                <item.icon className="w-4 h-4 mr-3" />
-                {item.label}
+                <Icon className="w-4 h-4" />
+                {t.label}
               </button>
-            )
-          ))}
+            );
+          })}
         </div>
 
-        {/* Settings Content */}
-        <div className="md:col-span-3 space-y-6">
-          <div className="bg-slate-900/50 border border-slate-800 rounded-3xl p-8 backdrop-blur-sm">
-            <h3 className="text-xl font-bold text-white mb-8 flex items-center">
-              <User className="w-5 h-5 mr-3 text-emerald-400" />
-              Profile Information
-            </h3>
-            
-            <div className="space-y-6">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-6">
-                <div>
-                  <label className="block text-[10px] font-black uppercase tracking-widest text-slate-500 mb-2">Display Name</label>
-                  <input 
-                    type="text" 
-                    defaultValue={user?.name}
-                    className="w-full bg-slate-950 border border-slate-800 rounded-xl px-4 py-3 text-white focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500/50 transition-all font-medium"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[10px] font-black uppercase tracking-widest text-slate-500 mb-2">Email address</label>
-                  <input 
-                    type="email" 
-                    defaultValue={user?.email}
-                    disabled
-                    className="w-full bg-slate-950/50 border border-slate-800 rounded-xl px-4 py-3 text-slate-500 font-medium cursor-not-allowed"
-                  />
-                </div>
-              </div>
-              
+        <div className="lg:col-span-3 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-xs">
+          {activeTab === "profile" && (
+            <form onSubmit={handleSaveProfile} className="space-y-4 max-w-lg">
+              <h2 className="text-base font-bold text-slate-900 dark:text-white">
+                Account Profile
+              </h2>
               <div>
-                <label className="block text-[10px] font-black uppercase tracking-widest text-slate-500 mb-2">Role & Access</label>
-                <div className="flex items-center gap-3">
-                  <span className="px-3 py-1.5 bg-slate-800 text-slate-300 rounded-lg text-xs font-bold ring-1 ring-slate-700">
-                    {user?.role} Portal
-                  </span>
-                  {user?.isLoanApprover && (
-                    <span className="px-3 py-1.5 bg-purple-500/10 text-purple-400 rounded-lg text-xs font-bold ring-1 ring-purple-500/20">
-                      Loan Approver
-                    </span>
-                  )}
-                </div>
+                <label className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Full Name
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
+                />
               </div>
-            </div>
-            
-            <div className="mt-12 pt-8 border-t border-slate-800 flex justify-end">
-              <button className="px-8 py-3 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl font-bold shadow-lg shadow-emerald-500/20 transition-all active:scale-95">
-                Save Profile Updates
+              <div>
+                <label className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Nickname
+                </label>
+                <input
+                  type="text"
+                  value={nickname}
+                  onChange={(e) => setNickname(e.target.value)}
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Email Address
+                </label>
+                <input
+                  type="email"
+                  disabled
+                  value={user?.email || ""}
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 text-slate-500 text-sm"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={savingProfile}
+                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold cursor-pointer disabled:opacity-50"
+              >
+                {savingProfile ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
+                Save Profile
               </button>
-            </div>
-          </div>
+            </form>
+          )}
 
-          <div className="bg-slate-900/50 border border-slate-800 rounded-3xl p-8 backdrop-blur-sm">
-            <h3 className="text-xl font-bold text-white mb-8 flex items-center text-red-400">
-              <Shield className="w-5 h-5 mr-3" />
-              Security Settings
-            </h3>
-            
-            <div className="space-y-6">
+          {activeTab === "security" && (
+            <form onSubmit={handleSavePassword} className="space-y-4 max-w-lg">
+              <h2 className="text-base font-bold text-slate-900 dark:text-white">
+                Change Password
+              </h2>
               <div>
-                <h4 className="text-sm font-bold text-slate-200">Session Security</h4>
-                <p className="text-xs text-slate-500 mt-1 mb-4">You are currently logged in via email/password authentication.</p>
-                <button className="flex items-center px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg text-xs font-bold transition-all ring-1 ring-slate-700">
-                  <Lock className="w-3.5 h-3.5 mr-2" />
-                  Request Password Reset
+                <label className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Current Password
+                </label>
+                <input
+                  type="password"
+                  required
+                  value={currentPass}
+                  onChange={(e) => setCurrentPass(e.target.value)}
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  New Password (min 8 characters)
+                </label>
+                <input
+                  type="password"
+                  required
+                  minLength={8}
+                  value={newPass}
+                  onChange={(e) => setNewPass(e.target.value)}
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">
+                  Confirm New Password
+                </label>
+                <input
+                  type="password"
+                  required
+                  value={confirmPass}
+                  onChange={(e) => setConfirmPass(e.target.value)}
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={savingPass}
+                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold cursor-pointer disabled:opacity-50"
+              >
+                {savingPass ? <Loader2 className="w-4 h-4 animate-spin" /> : <Lock className="w-4 h-4" />}
+                Update Password
+              </button>
+            </form>
+          )}
+
+          {activeTab === "organization" && isPrimaryAdmin && (
+            <div className="space-y-8">
+            <form onSubmit={handleSaveOrg} className="space-y-5">
+              <h2 className="text-base font-bold text-slate-900 dark:text-white">
+                Organization Bank &amp; Financial Policy
+              </h2>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Organization Name
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={orgForm.name}
+                    onChange={(e) => setOrgForm({ ...orgForm, name: e.target.value })}
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Bank Name
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={orgForm.bankName}
+                    onChange={(e) => setOrgForm({ ...orgForm, bankName: e.target.value })}
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Account Name
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={orgForm.accountName}
+                    onChange={(e) => setOrgForm({ ...orgForm, accountName: e.target.value })}
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Account Number
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={orgForm.accountNo}
+                    onChange={(e) => setOrgForm({ ...orgForm, accountNo: e.target.value })}
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Monthly Deposit (Rs.)
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    value={orgForm.depositAmount}
+                    onChange={(e) => setOrgForm({ ...orgForm, depositAmount: Number(e.target.value) })}
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Flat Late Fee (Rs.)
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    value={orgForm.lateFee}
+                    onChange={(e) => setOrgForm({ ...orgForm, lateFee: Number(e.target.value) })}
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Annual Loan Interest Rate (%)
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="0.1"
+                    value={orgForm.interestRate}
+                    onChange={(e) => setOrgForm({ ...orgForm, interestRate: Number(e.target.value) })}
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Overdue Penalty Rate (% Annual)
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="0.1"
+                    value={orgForm.penaltyRate}
+                    onChange={(e) => setOrgForm({ ...orgForm, penaltyRate: Number(e.target.value) })}
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Loan Term / Renewal Period (Days)
+                  </label>
+                  <input
+                    type="number"
+                    min="1"
+                    value={orgForm.renewalPeriod}
+                    onChange={(e) => setOrgForm({ ...orgForm, renewalPeriod: Number(e.target.value) })}
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm tabular-nums"
+                  />
+                </div>
+                <div>
+                  <label className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Service Charge Rate (%)
+                  </label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="0.1"
+                    value={orgForm.serviceChargeRate}
+                    onChange={(e) =>
+                      setOrgForm({ ...orgForm, serviceChargeRate: Number(e.target.value) })
+                    }
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm tabular-nums"
+                  />
+                </div>
+              </div>
+              <button
+                type="submit"
+                disabled={savingOrg}
+                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold cursor-pointer disabled:opacity-50"
+              >
+                {savingOrg ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
+                Save Organization Rules
+              </button>
+            </form>
+            {user?.organizationId && (
+              <RateRevisionSection
+                organizationId={user.organizationId}
+                onUpdated={invalidateFinance}
+              />
+            )}
+            </div>
+          )}
+
+          {activeTab === "appearance" && (
+            <div className="space-y-4 max-w-lg">
+              <h2 className="text-base font-bold text-slate-900 dark:text-white">
+                Theme Preference
+              </h2>
+              <p className="text-sm text-slate-500 dark:text-slate-400">
+                Choose between high-contrast Light mode (recommended for accounting &amp; printing) or Dark mode.
+              </p>
+              <div className="grid grid-cols-2 gap-4">
+                <button
+                  type="button"
+                  onClick={() => setTheme("light")}
+                  className={`p-4 rounded-2xl border text-left transition-all cursor-pointer ${
+                    theme === "light"
+                      ? "border-emerald-500 ring-2 ring-emerald-500/20 bg-emerald-50/40 dark:bg-emerald-500/10"
+                      : "border-slate-200 dark:border-slate-700"
+                  }`}
+                >
+                  <Sun className="w-5 h-5 text-amber-500 mb-2" />
+                  <p className="text-sm font-bold text-slate-900 dark:text-white">Light Mode</p>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">Crisp high-contrast default</p>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTheme("dark")}
+                  className={`p-4 rounded-2xl border text-left transition-all cursor-pointer ${
+                    theme === "dark"
+                      ? "border-emerald-500 ring-2 ring-emerald-500/20 bg-emerald-50/40 dark:bg-emerald-500/10"
+                      : "border-slate-200 dark:border-slate-700"
+                  }`}
+                >
+                  <Moon className="w-5 h-5 text-indigo-400 mb-2" />
+                  <p className="text-sm font-bold text-slate-900 dark:text-white">Dark Mode</p>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">Low-glare evening workspace</p>
                 </button>
               </div>
             </div>
-          </div>
+          )}
         </div>
       </div>
     </div>

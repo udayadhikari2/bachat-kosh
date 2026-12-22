@@ -1,47 +1,87 @@
 "use server";
 
+import mongoose from "mongoose";
 import connectDB from "@/lib/db";
+import { withTransaction } from "@/lib/db/transactions";
 import User from "@/lib/models/User";
 import Deposit from "@/lib/models/Deposit";
 import Loan from "@/lib/models/Loan";
 import Notification from "@/lib/models/Notification";
-import mongoose from "mongoose";
+import AdminAudit from "@/lib/models/AdminAudit";
+import {
+  requireMemberAccess,
+  requireOrgAdmin,
+  requireSession,
+  actionErrorResponse,
+} from "@/lib/auth/guards";
 import { getAdminDepositStats } from "@/lib/actions/deposit";
-import { getBankLedger } from "@/lib/actions/bank-ledger";
 import { getFinancialHealth } from "@/lib/actions/loan";
-import { getCurrentNepaliDate, parseNepaliMonth } from "@/lib/utils/nepali-date";
+import { getBankLedgerFast, reconcileFromMonth } from "@/lib/services/ledger-service";
+import { getCurrentNepaliDate, parseNepaliMonth } from "@/lib/domain/nepali-date";
+import { getDepositAdvanceDelta } from "@/lib/domain/deposit-math";
+import { calculateOrgValuationAndNav } from "@/lib/domain/ledger-math";
+
+const SAFE_FAMILY_PROJECTION =
+  "name nickname accountNumber profileImage isMinor advanceBalance email phoneNumber allowFamilySwitch";
 
 export async function getMemberActivity(userId: string) {
   try {
+    await requireMemberAccess(userId);
     await connectDB();
 
-    // 1. Fetch User Info
-    const user = await User.findById(userId)
-      .populate("familyMembers.memberId", "name accountNumber profileImage isMinor advanceBalance email phoneNumber allowFamilySwitch")
-      .lean();
-    if (!user) throw new Error("Member not found");
+    const userObjId = new mongoose.Types.ObjectId(userId);
 
-    // 2. Fetch All Deposits
-    const deposits = await Deposit.find({ userId: new mongoose.Types.ObjectId(userId) })
-      .sort({ createdAt: -1 })
-      .lean();
+    // Fetch in parallel; NEVER select Deposit.proof Base64 strings in bulk timeline lists!
+    const [user, deposits, loans, notifications, guardedMinors] = await Promise.all([
+      User.findById(userObjId)
+        .populate("familyMembers.memberId", SAFE_FAMILY_PROJECTION)
+        .lean(),
+      Deposit.find({ userId: userObjId })
+        .select(
+          "_id depositType amount advancedPayment creditUsed fineApplied month depositDate status remarks rejectionReason createdAt proof"
+        )
+        .sort({ createdAt: -1 })
+        .limit(200)
+        .lean(),
+      Loan.find({ userId: userObjId, status: { $ne: "DELETED" } })
+        .sort({ createdAt: -1 })
+        .limit(50)
+        .lean(),
+      Notification.find({ recipientId: userObjId })
+        .sort({ createdAt: -1 })
+        .limit(30)
+        .lean(),
+      User.find({ guardianId: userObjId, isActive: true })
+        .select(SAFE_FAMILY_PROJECTION)
+        .lean(),
+    ]);
 
-    // 3. Fetch All Loans
-    const loans = await Loan.find({ userId: new mongoose.Types.ObjectId(userId) })
-      .sort({ createdAt: -1 })
-      .lean();
+    if (!user) return { success: false, error: "Member not found" };
 
-    // 4. Fetch Notifications
-    const notifications = await Notification.find({ recipientId: new mongoose.Types.ObjectId(userId) })
-      .sort({ createdAt: -1 })
-      .limit(50)
-      .lean();
+    // Merge guarded minors into familyMembers if not already linked
+    const existingFamIds = new Set(
+      (user.familyMembers || [])
+        .map((f) => {
+          const m = f.memberId as unknown as { _id?: { toString(): string } } | null;
+          return m?._id?.toString();
+        })
+        .filter(Boolean)
+    );
+    const enrichedUser = {
+      ...user,
+      familyMembers: [
+        ...(user.familyMembers || []).filter((f) => Boolean(f.memberId)),
+        ...guardedMinors
+          .filter((m) => !existingFamIds.has(m._id.toString()))
+          .map((m) => ({ memberId: m, relationship: "Minor (Guardian)" })),
+      ],
+    };
 
-    // 5. Construct Timeline
-    const timeline: any[] = [];
+    const timeline: Array<Record<string, unknown>> = [];
 
-    // Add Deposits to timeline
-    deposits.forEach((dep: any) => {
+    for (const dep of deposits) {
+      // Only send short URLs directly; lazy-load large inline Base64 via /api/v1/deposits/[id]/proof
+      const isInlineBase64 = typeof dep.proof === "string" && dep.proof.startsWith("data:");
       timeline.push({
         id: dep._id.toString(),
         date: dep.depositDate || dep.createdAt,
@@ -51,29 +91,30 @@ export async function getMemberActivity(userId: string) {
         status: dep.status,
         month: dep.month,
         details: dep.remarks,
+        rejectionReason: dep.rejectionReason,
         advancedPayment: dep.advancedPayment,
         creditUsed: dep.creditUsed,
-        proof: dep.proof,
+        fineApplied: dep.fineApplied,
+        hasProof: Boolean(dep.proof),
+        proof: isInlineBase64 ? "" : dep.proof || "",
         depositType: dep.depositType,
       });
-    });
+    }
 
-    // Add Loans and Loan Payments to timeline
-    loans.forEach((loan: any) => {
-      // The loan request itself
+    for (const loan of loans) {
       timeline.push({
         id: loan._id.toString(),
         date: loan.createdAt,
         type: "LOAN_REQUEST",
-        title: `Loan Requested`,
+        title: "Loan Requested",
         amount: loan.principalAmount,
         status: loan.status,
         details: loan.reason,
       });
 
-      // Individual payments
       if (loan.payments) {
-        loan.payments.forEach((pmt: any, idx: number) => {
+        loan.payments.forEach((pmt, idx) => {
+          const isBase64 = typeof pmt.proof === "string" && pmt.proof.startsWith("data:");
           timeline.push({
             id: pmt._id ? pmt._id.toString() : `${loan._id}-pmt-${idx}`,
             date: pmt.date,
@@ -81,20 +122,19 @@ export async function getMemberActivity(userId: string) {
             title: `Loan Repayment (${pmt.type})`,
             amount: pmt.amount,
             status: pmt.verified ? "APPROVED" : "PENDING",
-            details: pmt.proof,
+            details: isBase64 ? "" : pmt.proof,
             loanId: loan._id.toString(),
           });
         });
       }
 
-      // Renewals
       if (loan.renewalHistory) {
-        loan.renewalHistory.forEach((ren: any, idx: number) => {
+        loan.renewalHistory.forEach((ren, idx) => {
           timeline.push({
             id: ren._id ? ren._id.toString() : `${loan._id}-ren-${idx}`,
             date: ren.date,
             type: "LOAN_RENEWAL",
-            title: `Loan Renewed`,
+            title: "Loan Renewed",
             amount: ren.renewalAmount,
             status: "APPROVED",
             details: `Extended by ${ren.extensionDays} days`,
@@ -102,33 +142,30 @@ export async function getMemberActivity(userId: string) {
           });
         });
       }
-    });
+    }
 
-    // Add Notifications to timeline
-    notifications.forEach((notif: any) => {
-       timeline.push({
-         id: notif._id.toString(),
-         date: notif.createdAt,
-         type: "NOTIFICATION",
-         title: notif.title,
-         amount: 0,
-         status: "INFO",
-         details: notif.message,
-       });
-    });
+    for (const notif of notifications) {
+      timeline.push({
+        id: notif._id.toString(),
+        date: notif.createdAt,
+        type: "NOTIFICATION",
+        title: notif.title,
+        amount: 0,
+        status: "INFO",
+        details: notif.message,
+      });
+    }
 
-    // Sort timeline by date descending
-    timeline.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+    timeline.sort(
+      (a, b) => new Date(String(b.date)).getTime() - new Date(String(a.date)).getTime()
+    );
 
-    // Fetch Organization-wide stats for user dashboard
-    const orgId = user.organizationId;
     let orgStats = null;
-    if (orgId) {
+    if (user.organizationId) {
       try {
-        const orgIdStr = orgId.toString();
+        const orgIdStr = user.organizationId.toString();
         const currentNepali = getCurrentNepaliDate();
         const currentMonthStr = `${currentNepali.monthName} ${currentNepali.year}`;
-        
         const statsRes = await getOrganizationFinancialStats(orgIdStr, currentMonthStr);
         if (statsRes.success && statsRes.data) {
           orgStats = {
@@ -138,123 +175,181 @@ export async function getMemberActivity(userId: string) {
           };
         }
       } catch (err) {
-        console.error("Error loading orgStats in getMemberActivity:", err);
+        console.error("[MEMBER_ORG_STATS_WARN]:", err);
       }
     }
+
+    const totalMonthlySavings = deposits
+      .filter((d) => d.status === "APPROVED" && d.depositType === "MONTHLY")
+      .reduce((sum, d) => sum + (d.amount || 0), 0);
+
+    const totalDepositsAll = deposits
+      .filter((d) => d.status === "APPROVED")
+      .reduce((sum, d) => sum + (d.amount || 0), 0);
 
     return {
       success: true,
-      data: JSON.parse(JSON.stringify({
-        user,
-        stats: {
-          totalDeposits: deposits.filter(d => d.status === "APPROVED").reduce((sum, d) => sum + d.amount, 0),
-          activeLoans: loans.filter(l => l.status === "ACTIVE").length,
-          totalLoanPaid: loans.reduce((sum, l) => sum + (l.principalPaid || 0), 0),
-          currentAdvanceBalance: user.advanceBalance || 0
-        },
-        timeline,
-        loans,
-        orgStats
-      }))
+      data: JSON.parse(
+        JSON.stringify({
+          user: enrichedUser,
+          stats: {
+            totalDeposits: totalMonthlySavings || totalDepositsAll,
+            totalDepositsAll,
+            activeLoans: loans.filter((l) => l.status === "ACTIVE" || l.status === "OVERDUE")
+              .length,
+            totalLoanPaid: loans.reduce((sum, l) => sum + (l.principalPaid || 0), 0),
+            currentAdvanceBalance: user.advanceBalance || 0,
+          },
+          timeline,
+          loans,
+          orgStats,
+        })
+      ),
     };
-  } catch (error: any) {
-    return { success: false, error: error.message };
+  } catch (error) {
+    return actionErrorResponse(error);
   }
 }
 
-export async function deleteTimelineEvents(userId: string, events: { id: string; type: string; loanId?: string }[]) {
+/**
+ * Primary ADMIN only. Safely reverses ONLY APPROVED deposit advance deltas and
+ * deletes notification events inside a transaction; refuses unsafe raw loan payment
+ * stripping so Loan counters & BankLedger are never silently corrupted.
+ */
+export async function deleteTimelineEvents(
+  userId: string,
+  events: { id: string; type: string; loanId?: string }[]
+) {
   try {
     await connectDB();
-    const user = await User.findById(userId);
-    if (!user) throw new Error("Member not found");
-
-    for (const event of events) {
-      if (event.type === "DEPOSIT") {
-        const deposit = await Deposit.findById(event.id);
-        if (deposit) {
-          // Automatic balance adjustment
-          let advanceChange = 0;
-          if (deposit.advancedPayment > 0) advanceChange -= deposit.advancedPayment;
-          if (deposit.creditUsed > 0) advanceChange += deposit.creditUsed;
-          
-          if (advanceChange !== 0) {
-            await User.findByIdAndUpdate(userId, { $inc: { advanceBalance: advanceChange } });
-          }
-          await Deposit.findByIdAndDelete(event.id);
-          await Notification.deleteMany({ relatedId: event.id });
-        }
-      } else if (event.type === "LOAN_REQUEST") {
-        await Loan.findByIdAndDelete(event.id);
-      } else if (event.type === "LOAN_PAYMENT" && event.loanId) {
-        await Loan.findByIdAndUpdate(event.loanId, {
-          $pull: { payments: { _id: event.id } }
-        });
-      } else if (event.type === "LOAN_RENEWAL" && event.loanId) {
-        await Loan.findByIdAndUpdate(event.loanId, {
-          $pull: { renewalHistory: { _id: event.id } }
-        });
-      } else if (event.type === "NOTIFICATION") {
-        await Notification.findByIdAndDelete(event.id);
-      }
+    const targetUser = await User.findById(userId).select("organizationId").lean();
+    if (!targetUser || !targetUser.organizationId) {
+      return { success: false, error: "Member not found." };
     }
-    
-    // Cleanup any orphaned notifications if desired, etc.
+
+    const { user: admin, organizationId } = await requireOrgAdmin(
+      targetUser.organizationId.toString(),
+      { allowSecondary: false, allowDeveloper: true }
+    );
+
+    const affectedMonths = new Set<string>();
+
+    await withTransaction(async (session) => {
+      for (const event of events) {
+        if (event.type === "DEPOSIT") {
+          const deposit = await Deposit.findOne({
+            _id: event.id,
+            userId,
+            organizationId,
+          }).session(session || null);
+          if (deposit) {
+            if (deposit.status === "APPROVED") {
+              const delta = getDepositAdvanceDelta(deposit);
+              if (delta !== 0) {
+                await User.findByIdAndUpdate(
+                  userId,
+                  { $inc: { advanceBalance: -delta } },
+                  { session }
+                );
+              }
+              affectedMonths.add(deposit.month);
+            }
+            await Deposit.findByIdAndDelete(deposit._id, { session });
+            await Notification.deleteMany({ relatedId: deposit._id }, { session });
+          }
+        } else if (event.type === "NOTIFICATION") {
+          await Notification.findOneAndDelete(
+            { _id: event.id, recipientId: userId },
+            { session }
+          );
+        } else if (
+          event.type === "LOAN_REQUEST" ||
+          event.type === "LOAN_PAYMENT" ||
+          event.type === "LOAN_RENEWAL"
+        ) {
+          throw new Error(
+            "Loan records and settlements must be managed from the Loans console (Undo Settlement / Archive) to protect Bank Ledger integrity."
+          );
+        }
+      }
+
+      await AdminAudit.create(
+        [
+          {
+            adminId: admin.id,
+            organizationId,
+            action: "DELETE_TIMELINE_EVENTS",
+            previousValues: { userId, events },
+            status: "SUCCESS",
+          },
+        ],
+        { session }
+      );
+    });
+
+    for (const month of affectedMonths) {
+      await reconcileFromMonth(organizationId, month).catch(console.error);
+    }
+
     return { success: true };
-  } catch (error: any) {
-    return { success: false, error: error.message };
+  } catch (error) {
+    return actionErrorResponse(error);
   }
 }
 
 export async function getOrganizationFinancialStats(organizationId: string, monthStr: string) {
   try {
+    const session = await requireSession();
+    if (session.role !== "DEVELOPER" && session.organizationId !== organizationId) {
+      return { success: false, error: "Forbidden: Cross-organization access denied." };
+    }
+
     await connectDB();
     const target = parseNepaliMonth(monthStr);
+    const normalizedMonth = target.valid ? target.normalized : monthStr;
 
-    const [depositStatsRes, healthRes, ledgerRes] = await Promise.all([
-      getAdminDepositStats(organizationId, monthStr),
-      getFinancialHealth(organizationId, monthStr.split(" ")[0], target.year),
-      getBankLedger(organizationId, monthStr)
+    // Parallel O(1) reads (NO cascading ledger writes!)
+    const [depositStatsRes, healthRes, ledgerData, activeMemberCount] = await Promise.all([
+      getAdminDepositStats(organizationId, normalizedMonth),
+      getFinancialHealth(organizationId, target.monthName, target.year),
+      getBankLedgerFast(organizationId, normalizedMonth),
+      User.countDocuments({
+        organizationId: new mongoose.Types.ObjectId(organizationId),
+        role: "USER",
+        isActive: true,
+      }),
     ]);
 
-    const statsUpto = depositStatsRes.success && depositStatsRes.data ? depositStatsRes.data.upto : null;
-    const healthData = healthRes.success && healthRes.data ? healthRes.data : null;
-    const ledgerData = ledgerRes.success && ledgerRes.data ? ledgerRes.data : null;
+    const statsUpto =
+      depositStatsRes.success && "data" in depositStatsRes && depositStatsRes.data
+        ? depositStatsRes.data.upto
+        : null;
+    const healthData =
+      healthRes.success && "data" in healthRes && healthRes.data ? healthRes.data : null;
 
-    const totalCollectionUpto = statsUpto?.grandTotalCollection || 0;
-    const accruedInterest = healthData?.totalAccruedInterestActive || 0;
-    const outstandingFee = healthData?.totalOutstandingFeesActive || 0;
-    const totalValuation = totalCollectionUpto + accruedInterest + outstandingFee;
-
-    const totalCollection = totalValuation;
-    const closingBalance = ledgerData?.closingBalance || 0;
-
-    const advancePaidActive = healthData?.totalAdvancePaidActive || 0;
-    const bankChargesUpto = statsUpto?.bankCharges || 0;
-    const totalExpenditureUpto = statsUpto?.totalExpenditure || 0;
-    const totalDeductions = advancePaidActive + bankChargesUpto + totalExpenditureUpto;
-
-    const netAssets = totalValuation - totalDeductions;
-
-    const totalUsersCount = await User.countDocuments({
-      organizationId: new mongoose.Types.ObjectId(organizationId),
-      role: "USER",
+    const nav = calculateOrgValuationAndNav({
+      grandTotalCollection: statsUpto?.grandTotalCollection || 0,
+      accruedInterestActive: healthData?.totalAccruedInterestActive || 0,
+      outstandingFeesActive: healthData?.totalOutstandingFeesActive || 0,
+      advancePaidActive: healthData?.totalAdvancePaidActive || 0,
+      bankChargesUpto: statsUpto?.bankCharges || 0,
+      expenditureUpto: statsUpto?.totalExpenditure || 0,
+      activeMemberCount,
     });
-
-    const perMemberNetAssets = totalUsersCount > 0 ? Math.ceil(netAssets / totalUsersCount) : 0;
 
     return {
       success: true,
       data: {
-        totalCollection,
-        closingBalance,
-        perMemberNetAssets,
-        netAssets,
-        totalUsersCount,
-        totalExpenditure: totalExpenditureUpto,
-        bankCharges: bankChargesUpto,
-      }
+        totalCollection: nav.totalValuation,
+        closingBalance: ledgerData?.closingBalance || 0,
+        perMemberNetAssets: nav.perMemberNetAssets,
+        netAssets: nav.netAssets,
+        totalUsersCount: activeMemberCount,
+        totalExpenditure: statsUpto?.totalExpenditure || 0,
+        bankCharges: statsUpto?.bankCharges || 0,
+      },
     };
-  } catch (error: any) {
-    return { success: false, error: error.message };
+  } catch (error) {
+    return actionErrorResponse(error);
   }
 }

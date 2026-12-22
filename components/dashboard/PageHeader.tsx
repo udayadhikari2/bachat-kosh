@@ -1,27 +1,27 @@
-import { LucideIcon } from "lucide-react";
+"use client";
 
-interface PageHeaderProps {
+import { ReactNode } from "react";
+
+export default function PageHeader({
+  title,
+  description,
+  actions,
+}: {
   title: string;
   description?: string;
-  icon?: LucideIcon;
-  actions?: React.ReactNode;
-}
-
-export default function PageHeader({ title, description, icon: Icon, actions }: PageHeaderProps) {
+  actions?: ReactNode;
+}) {
   return (
-    <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 mb-8">
+    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-2">
       <div>
-        <div className="flex items-center gap-3">
-          {Icon && (
-            <div className="p-2 bg-emerald-500/10 rounded-lg text-emerald-400">
-              <Icon className="w-6 h-6" />
-            </div>
-          )}
-          <h1 className="text-3xl font-bold text-white tracking-tight leading-tight">{title}</h1>
-        </div>
-        {description && <p className="text-slate-400 mt-1 max-w-2xl">{description}</p>}
+        <h1 className="text-2xl font-extrabold tracking-tight text-slate-900 dark:text-white">
+          {title}
+        </h1>
+        {description && (
+          <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">{description}</p>
+        )}
       </div>
-      {actions && <div className="flex items-center gap-3">{actions}</div>}
+      {actions && <div className="flex flex-wrap items-center gap-2.5">{actions}</div>}
     </div>
   );
 }

@@ -1,317 +1,273 @@
 "use client";
 
-import { useState, useEffect, useRef } from "react";
-import { 
-  Calendar as CalendarIcon, 
-  ChevronLeft, 
-  ChevronRight, 
-  ChevronDown,
-  ChevronUp,
-  X
-} from "lucide-react";
-import { motion, AnimatePresence } from "framer-motion";
-import { 
-  adToBs, 
-  bsToAd, 
-  NEPALI_MONTHS, 
-  NEPALI_WEEKDAYS,
-  getDaysInMonth,
-  getStartDayOfMonth,
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Calendar as CalendarIcon, ChevronLeft, ChevronRight } from "lucide-react";
+import {
+  adToBs,
   getCurrentNepaliDate,
-  getNepaliYearRange
-} from "@/lib/utils/nepali-date";
+  getDaysInMonth,
+  getNepaliYearRange,
+  getStartDayOfMonth,
+  NEPALI_MONTHS,
+  NEPALI_WEEKDAYS,
+  safeBsToAd,
+  toNptDateParts,
+} from "@/lib/domain/nepali-date";
 
 interface NepaliDatePickerProps {
-  value: string; // ISO Date String
-  onChange: (date: string) => void;
+  value: Date | string | null;
+  onChange: (adDate: Date) => void;
   label?: string;
+  placeholder?: string;
+  minDate?: Date;
+  maxDate?: Date;
   disableFuture?: boolean;
-  position?: "top" | "bottom";
-  side?: "left" | "right" | "bottom" | "top";
-  compact?: boolean;
-  maxDate?: string; // ISO Date String
-  minDate?: string; // ISO Date String
   startYear?: number;
+  className?: string;
 }
 
-export default function NepaliDatePicker({ 
-  value, 
-  onChange, 
-  label, 
-  disableFuture, 
-  position = "bottom", 
-  side = "bottom", 
-  compact = false, 
-  maxDate,
+export default function NepaliDatePicker({
+  value,
+  onChange,
+  label,
+  placeholder = "Select Nepali Date",
   minDate,
-  startYear = 2070
+  maxDate,
+  disableFuture = false,
+  startYear = 2075,
+  className = "",
 }: NepaliDatePickerProps) {
-  const [isOpen, setIsOpen] = useState(false);
-  const [viewDate, setViewDate] = useState({ year: 2080, month: 1 });
-  const [selectedDate, setSelectedDate] = useState({ year: 0, month: 0, day: 0 });
+  const [open, setOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
 
-  useEffect(() => {
-    if (value) {
-      const converted = adToBs(new Date(value));
-      setSelectedDate({ year: converted.year, month: converted.month, day: converted.day });
-      setViewDate({ year: converted.year, month: converted.month });
-    } else {
-      const current = getCurrentNepaliDate();
-      setViewDate({ year: current.year, month: current.month });
-    }
-  }, [value]);
+  const todayBs = useMemo(() => getCurrentNepaliDate(), []);
+  const selectedBs = useMemo(() => (value ? adToBs(value) : null), [value]);
+
+  const [viewYear, setViewYear] = useState<number>(
+    selectedBs?.year && selectedBs.year >= 2000 ? selectedBs.year : todayBs.year || 2083
+  );
+  const [viewMonth, setViewMonth] = useState<number>(
+    selectedBs?.month && selectedBs.month >= 1 ? selectedBs.month : todayBs.month || 1
+  );
 
   useEffect(() => {
-    const handleClickOutside = (event: MouseEvent) => {
-      if (containerRef.current && !containerRef.current.contains(event.target as Node)) {
-        setIsOpen(false);
+    if (selectedBs?.year && selectedBs.year >= 2000) {
+      setViewYear(selectedBs.year);
+      setViewMonth(selectedBs.month);
+    }
+  }, [selectedBs?.year, selectedBs?.month]);
+
+  useEffect(() => {
+    if (!open) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
+        setOpen(false);
       }
     };
-    document.addEventListener("mousedown", handleClickOutside);
-    return () => document.removeEventListener("mousedown", handleClickOutside);
-  }, []);
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("mousedown", handleOutside);
+    document.addEventListener("keydown", handleEsc);
+    return () => {
+      document.removeEventListener("mousedown", handleOutside);
+      document.removeEventListener("keydown", handleEsc);
+    };
+  }, [open]);
 
-  const handlePrevMonth = () => {
-    if (viewDate.month === 1) {
-      setViewDate({ year: viewDate.year - 1, month: 12 });
-    } else {
-      setViewDate({ month: viewDate.month - 1, year: viewDate.year });
-    }
-  };
+  const years = useMemo(() => getNepaliYearRange(startYear, 2), [startYear]);
+  const startDay = useMemo(() => getStartDayOfMonth(viewYear, viewMonth), [viewYear, viewMonth]);
+  const daysInMonth = useMemo(() => getDaysInMonth(viewYear, viewMonth), [viewYear, viewMonth]);
 
-  const handleNextMonth = () => {
-    if (viewDate.month === 12) {
-      setViewDate({ year: viewDate.year + 1, month: 1 });
-    } else {
-      setViewDate({ month: viewDate.month + 1, year: viewDate.year });
-    }
-  };
-
-  const isDateDisabled = (day: number) => {
-    const adDate = bsToAd(viewDate.year, viewDate.month, day);
-    
-    if (maxDate) {
-      const maxLimit = new Date(maxDate);
-      maxLimit.setHours(23, 59, 59, 999);
-      if (adDate > maxLimit) return true;
-    }
-
-    if (minDate) {
-      const minLimit = new Date(minDate);
-      minLimit.setHours(0, 0, 0, 0);
-      if (adDate < minLimit) return true;
-    }
-
-    if (disableFuture) {
-      const today = new Date();
-      today.setHours(23, 59, 59, 999); // Allow today
-      if (adDate > today) return true;
-    }
-
+  const isDayDisabled = (day: number) => {
+    const ad = safeBsToAd(viewYear, viewMonth, day);
+    if (!ad) return true;
+    const dayEndMs = ad.getTime() + 24 * 60 * 60 * 1000 - 1;
+    if (minDate && dayEndMs < minDate.getTime()) return true;
+    if (maxDate && ad.getTime() > maxDate.getTime()) return true;
+    if (disableFuture && ad.getTime() > Date.now()) return true;
     return false;
   };
-
-  const prevMonthDisabled = (() => {
-    if (!minDate) return false;
-    try {
-      const minBs = adToBs(new Date(minDate));
-      if (viewDate.year < minBs.year) return true;
-      if (viewDate.year === minBs.year && viewDate.month <= minBs.month) return true;
-      return false;
-    } catch {
-      return false;
-    }
-  })();
-
-  const nextMonthDisabled = (() => {
-    if (!maxDate && disableFuture) {
-      const todayBs = getCurrentNepaliDate();
-      if (viewDate.year > todayBs.year) return true;
-      if (viewDate.year === todayBs.year && viewDate.month >= todayBs.month) return true;
-      return false;
-    }
-    if (maxDate) {
-      try {
-        const maxBs = adToBs(new Date(maxDate));
-        if (viewDate.year > maxBs.year) return true;
-        if (viewDate.year === maxBs.year && viewDate.month >= maxBs.month) return true;
-        return false;
-      } catch {}
-    }
-    return false;
-  })();
 
   const handleSelectDay = (day: number) => {
-    if (isDateDisabled(day)) return;
-    const adDate = bsToAd(viewDate.year, viewDate.month, day);
-    onChange(adDate.toISOString());
-    setIsOpen(false);
+    const ad = safeBsToAd(viewYear, viewMonth, day);
+    if (!ad) return;
+    onChange(ad);
+    setOpen(false);
   };
 
-  const startDay = getStartDayOfMonth(viewDate.year, viewDate.month);
-  const daysInMonth = getDaysInMonth(viewDate.year, viewDate.month);
-  
-  const days = [];
-  for (let i = 0; i < startDay; i++) {
-    days.push(null);
-  }
-  for (let i = 1; i <= daysInMonth; i++) {
-    days.push(i);
-  }
+  const goPrevMonth = () => {
+    if (viewMonth === 1) {
+      if (viewYear > 2000) {
+        setViewMonth(12);
+        setViewYear((y) => y - 1);
+      }
+    } else {
+      setViewMonth((m) => m - 1);
+    }
+  };
 
-  const formattedValue = selectedDate.year 
-    ? `${NEPALI_MONTHS[selectedDate.month - 1]} ${selectedDate.day.toString().padStart(2, '0')}, ${selectedDate.year}`
-    : "Select Nepali Date";
+  const goNextMonth = () => {
+    if (viewMonth === 12) {
+      if (viewYear < 2090) {
+        setViewMonth(1);
+        setViewYear((y) => y + 1);
+      }
+    } else {
+      setViewMonth((m) => m + 1);
+    }
+  };
+
+  const displayText =
+    selectedBs && selectedBs.year > 0
+      ? `${selectedBs.monthName} ${selectedBs.day}, ${selectedBs.year}`
+      : placeholder;
+
+  const selectedAdLabel = useMemo(() => {
+    if (!value) return "";
+    const parts = toNptDateParts(value);
+    if (!parts) return "";
+    return `${parts.year}-${String(parts.month).padStart(2, "0")}-${String(parts.day).padStart(2, "0")} AD`;
+  }, [value]);
+
+  const handleSelectToday = () => {
+    const ad = safeBsToAd(todayBs.year, todayBs.month, todayBs.day);
+    if (!ad) return;
+    setViewYear(todayBs.year);
+    setViewMonth(todayBs.month);
+    onChange(ad);
+    setOpen(false);
+  };
 
   return (
-    <div className="space-y-3 relative" ref={containerRef}>
-      {label && <label className="text-[10px] font-black text-slate-500 uppercase tracking-[0.2em] ml-2">{label}</label>}
-      
-      <button 
+    <div ref={containerRef} className={`relative ${className}`}>
+      {label && (
+        <label className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+          {label}
+        </label>
+      )}
+      <button
         type="button"
-        onClick={() => setIsOpen(!isOpen)}
-        className={`w-full flex items-center justify-between gap-4 px-6 py-4 bg-white/[0.03] border rounded-2xl ring-1 ring-white/5 transition-all group ${isOpen ? 'border-emerald-500/50 bg-white/[0.05]' : 'border-white/5 hover:border-emerald-500/30'}`}
+        onClick={() => setOpen((o) => !o)}
+        className="w-full flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-white text-sm font-medium hover:border-emerald-500 transition-colors cursor-pointer"
       >
-        <div className="flex items-center gap-4">
-          <div className={`p-2 rounded-xl transition-all ${selectedDate.year ? 'bg-emerald-500/20 text-emerald-400' : 'bg-white/5 text-slate-600 group-hover:text-slate-400'}`}>
-            <CalendarIcon className="w-4 h-4" />
-          </div>
-          <span className={`text-xs font-black uppercase tracking-widest ${selectedDate.year ? 'text-white' : 'text-slate-600'}`}>
-            {formattedValue}
-          </span>
-        </div>
-        <ChevronDown className={`w-4 h-4 text-slate-700 transition-transform duration-500 ${isOpen ? 'rotate-180 text-emerald-500' : ''}`} />
+        <span className={selectedBs?.year ? "" : "text-slate-400"}>{displayText}</span>
+        <CalendarIcon className="w-4 h-4 text-slate-400 shrink-0" />
       </button>
 
-      <AnimatePresence>
-        {isOpen && (
-          <motion.div 
-            initial={{ 
-              opacity: 0, 
-              y: side === "top" ? -10 : (side === "bottom" ? 10 : 0),
-              x: side === "left" ? -10 : (side === "right" ? 10 : 0),
-              scale: 0.95 
-            }}
-            animate={{ opacity: 1, y: 0, x: 0, scale: 1 }}
-            exit={{ 
-              opacity: 0, 
-              y: side === "top" ? -10 : (side === "bottom" ? 10 : 0),
-              x: side === "left" ? -10 : (side === "right" ? 10 : 0),
-              scale: 0.95 
-            }}
-            onClick={(e) => e.stopPropagation()}
-            className={`
-              absolute z-[300] overflow-hidden backdrop-blur-3xl ring-1 ring-white/5
-              ${compact ? 'w-60' : 'w-80'} bg-slate-900/95 border border-white/10 rounded-[40px] shadow-[0_30px_100px_rgba(0,0,0,0.9)]
-              ${side === "top" ? "bottom-full left-0 mb-3" : ""}
-              ${side === "bottom" ? "top-full left-0 mt-3" : ""}
-              ${side === "left" ? "right-full top-0 mr-4" : ""}
-              ${side === "right" ? "left-full top-0 ml-4" : ""}
-            `}
-          >
-            {/* Header */}
-            <div className={`${compact ? 'p-3' : 'p-6'} flex items-center justify-between border-b border-white/5 bg-white/[0.02]`}>
-              <button 
-                type="button"
-                disabled={prevMonthDisabled}
-                onClick={handlePrevMonth} 
-                className="p-2 hover:bg-white/5 disabled:opacity-20 disabled:hover:bg-transparent disabled:cursor-not-allowed rounded-xl text-slate-500 hover:text-white transition-all active:scale-90"
+      {open && (
+        <div className="absolute z-50 mt-2 w-72 rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-2xl p-3.5">
+          <div className="flex items-center justify-between gap-1 mb-3">
+            <button
+              type="button"
+              onClick={goPrevMonth}
+              aria-label="Previous month"
+              className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+            >
+              <ChevronLeft className="w-4 h-4" />
+            </button>
+
+            <div className="flex items-center gap-1.5">
+              <select
+                aria-label="Select month"
+                value={viewMonth}
+                onChange={(e) => setViewMonth(Number(e.target.value))}
+                className="text-xs font-semibold bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-white rounded-lg px-2 py-1 focus:outline-none cursor-pointer"
               >
-                <ChevronLeft className={`${compact ? 'w-4 h-4' : 'w-6 h-6'}`} />
-              </button>
-              <div className="text-center group cursor-default">
-                <p className={`font-black text-emerald-500 uppercase tracking-[0.2em] mb-1 group-hover:scale-110 transition-transform ${compact ? 'text-[8px]' : 'text-[11px]'}`}>
-                  {NEPALI_MONTHS[viewDate.month - 1]}
-                </p>
-                <select 
-                  value={viewDate.year} 
-                  onChange={(e) => setViewDate({ ...viewDate, year: Number(e.target.value) })}
-                  className="bg-transparent border-none p-0 font-black text-white tracking-tight focus:ring-0 cursor-pointer text-center outline-none hover:text-emerald-400 transition-colors appearance-none"
-                  style={{ fontSize: compact ? '14px' : '20px' }}
-                >
-                  {getNepaliYearRange(startYear).map((y: number) => (
-                    <option key={y} value={y} className="bg-slate-900 text-white text-sm">{y}</option>
-                  ))}
-                </select>
+                {NEPALI_MONTHS.map((m, idx) => (
+                  <option key={m} value={idx + 1}>
+                    {m}
+                  </option>
+                ))}
+              </select>
+              <select
+                aria-label="Select year"
+                value={viewYear}
+                onChange={(e) => setViewYear(Number(e.target.value))}
+                className="text-xs font-semibold bg-slate-100 dark:bg-slate-800 text-slate-900 dark:text-white rounded-lg px-2 py-1 focus:outline-none cursor-pointer"
+              >
+                {years.map((y) => (
+                  <option key={y} value={y}>
+                    {y}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <button
+              type="button"
+              onClick={goNextMonth}
+              aria-label="Next month"
+              className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+            >
+              <ChevronRight className="w-4 h-4" />
+            </button>
+          </div>
+
+          <div className="grid grid-cols-7 gap-1 mb-1">
+            {NEPALI_WEEKDAYS.map((wd, idx) => (
+              <div
+                key={wd}
+                className={`text-center text-[11px] font-semibold py-1 ${
+                  idx === 6 ? "text-rose-500 dark:text-rose-400" : "text-slate-400"
+                }`}
+              >
+                {wd}
               </div>
-              <button 
-                type="button"
-                disabled={nextMonthDisabled}
-                onClick={handleNextMonth} 
-                className="p-2 hover:bg-white/5 disabled:opacity-20 disabled:hover:bg-transparent disabled:cursor-not-allowed rounded-xl text-slate-500 hover:text-white transition-all active:scale-90"
-              >
-                <ChevronRight className={`${compact ? 'w-4 h-4' : 'w-6 h-6'}`} />
-              </button>
-            </div>
+            ))}
+          </div>
 
-            {/* Weekdays */}
-            <div className={`grid grid-cols-7 gap-1 ${compact ? 'p-3' : 'p-6'} pb-0`}>
-              {NEPALI_WEEKDAYS.map(wd => (
-                <div key={wd} className={`text-center font-black text-slate-600 uppercase tracking-widest py-2 ${compact ? 'text-[7px]' : 'text-[9px]'}`}>
-                  {wd.substring(0, 3)}
-                </div>
-              ))}
-            </div>
+          <div className="grid grid-cols-7 gap-1">
+            {Array.from({ length: startDay }).map((_, idx) => (
+              <div key={`empty-${idx}`} />
+            ))}
+            {Array.from({ length: daysInMonth }).map((_, idx) => {
+              const day = idx + 1;
+              const disabled = isDayDisabled(day);
+              const isSelected =
+                selectedBs?.year === viewYear &&
+                selectedBs?.month === viewMonth &&
+                selectedBs?.day === day;
+              const isToday =
+                todayBs.year === viewYear && todayBs.month === viewMonth && todayBs.day === day;
+              const isSaturday = (startDay + idx) % 7 === 6;
 
-            {/* Days Grid */}
-            <div className={`grid grid-cols-7 gap-2 ${compact ? 'p-3' : 'p-6'} pt-2`}>
-              {days.map((day, idx) => {
-                const isSelected = day === selectedDate.day && viewDate.month === selectedDate.month && viewDate.year === selectedDate.year;
-                const isToday = day === getCurrentNepaliDate().day && viewDate.month === getCurrentNepaliDate().month && viewDate.year === getCurrentNepaliDate().year;
-                const disabled = day ? isDateDisabled(day) : false;
-                
-                return (
-                  <div key={idx} className="aspect-square flex items-center justify-center">
-                    {day ? (
-                      <button
-                        type="button"
-                        onClick={() => handleSelectDay(day)}
-                        disabled={disabled}
-                        className={`
-                          w-full h-full rounded-xl font-black transition-all relative group/day
-                          ${compact ? 'text-[10px]' : 'text-[13px]'}
-                          ${isSelected ? 'bg-emerald-600 text-white shadow-[0_8px_20px_rgba(16,185,129,0.4)]' : 'text-slate-400 hover:bg-white/5 hover:text-white'}
-                          ${isToday && !isSelected ? 'ring-1 ring-emerald-500/30' : ''}
-                          ${disabled ? 'opacity-10 cursor-not-allowed grayscale' : ''}
-                        `}
-                      >
-                        {day}
-                        {isToday && !isSelected && (
-                          <motion.span 
-                            layoutId="today-dot"
-                            className="absolute bottom-1.5 left-1/2 -translate-x-1/2 w-1 h-1 bg-emerald-500 rounded-full shadow-[0_0_5px_rgba(16,185,129,0.8)]" 
-                          />
-                        )}
-                        {!isSelected && !disabled && (
-                          <div className="absolute inset-0 bg-emerald-500/0 group-hover/day:bg-emerald-500/5 rounded-xl transition-colors" />
-                        )}
-                      </button>
-                    ) : (
-                      <div className="w-full h-full" />
-                    )}
-                  </div>
-                );
-              })}
-            </div>
+              return (
+                <button
+                  key={day}
+                  type="button"
+                  disabled={disabled}
+                  onClick={() => handleSelectDay(day)}
+                  className={`h-8 rounded-lg text-xs font-medium transition-colors tabular-nums ${
+                    isSelected
+                      ? "bg-emerald-600 text-white font-bold"
+                      : isToday
+                        ? "border border-emerald-500 text-emerald-700 dark:text-emerald-300 font-semibold"
+                        : isSaturday
+                          ? "text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-500/10"
+                          : "text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                  } ${disabled ? "opacity-30 cursor-not-allowed" : "cursor-pointer"}`}
+                >
+                  {day}
+                </button>
+              );
+            })}
+          </div>
 
-            {/* Quick Year/Month jump */}
-            <div className="p-3 bg-white/[0.02] border-t border-white/5 flex justify-center">
-               <button 
-                 type="button"
-                 onClick={() => {
-                   const current = getCurrentNepaliDate();
-                   setViewDate({ year: current.year, month: current.month });
-                 }}
-                 className="text-[9px] font-black text-slate-500 hover:text-emerald-400 uppercase tracking-widest transition-colors flex items-center gap-2"
-               >
-                 <div className="w-1.5 h-1.5 bg-emerald-500 rounded-full animate-pulse" />
-                 Return to Today
-               </button>
-            </div>
-          </motion.div>
-        )}
-      </AnimatePresence>
+          <div className="mt-3 pt-2.5 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between text-[11px]">
+            <span className="text-slate-500 dark:text-slate-400 tabular-nums">
+              {selectedAdLabel || `${daysInMonth} days in ${NEPALI_MONTHS[viewMonth - 1]}`}
+            </span>
+            <button
+              type="button"
+              onClick={handleSelectToday}
+              className="font-semibold text-emerald-600 dark:text-emerald-400 hover:underline cursor-pointer"
+            >
+              Today
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

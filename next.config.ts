@@ -1,8 +1,16 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
-  // instrumentation.ts is auto-detected in Next.js 15+ (no config needed)
+  images: {
+    remotePatterns: [
+      {
+        protocol: "https",
+        hostname: "res.cloudinary.com",
+      },
+    ],
+  },
   experimental: {
+    optimizePackageImports: ["lucide-react", "date-fns", "recharts", "framer-motion"],
     serverActions: {
       bodySizeLimit: "10mb",
     },

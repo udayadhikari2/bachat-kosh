@@ -1,13 +1,16 @@
 import mongoose, { Schema, Document } from "mongoose";
 
 export interface INotification extends Document {
+  organizationId?: mongoose.Types.ObjectId;
   senderId: mongoose.Types.ObjectId;
-  recipientId?: mongoose.Types.ObjectId; // Optional for directed notification
-  targetRole?: "ADMIN" | "USER" | "ALL"; // Role-based broadcasting
-  relatedId?: mongoose.Types.ObjectId; // Linked entity ID (e.g. Deposit ID)
+  recipientId?: mongoose.Types.ObjectId;
+  targetRole?: "ADMIN" | "USER" | "ALL";
+  relatedId?: mongoose.Types.ObjectId;
   title: string;
   message: string;
   isRead: boolean;
+  readBy?: mongoose.Types.ObjectId[];
+  deletedBy?: mongoose.Types.ObjectId[];
   type: "INFO" | "WARNING" | "SUCCESS";
   createdAt: Date;
   updatedAt: Date;
@@ -15,25 +18,32 @@ export interface INotification extends Document {
 
 const NotificationSchema: Schema = new Schema(
   {
+    organizationId: { type: Schema.Types.ObjectId, ref: "Organization" },
     senderId: { type: Schema.Types.ObjectId, ref: "User", required: true },
     recipientId: { type: Schema.Types.ObjectId, ref: "User" },
-    targetRole: { 
-      type: String, 
+    targetRole: {
+      type: String,
       enum: ["ADMIN", "USER", "ALL"],
-      default: "ALL"
     },
     relatedId: { type: Schema.Types.ObjectId },
     title: { type: String, required: true },
     message: { type: String, required: true },
     isRead: { type: Boolean, default: false },
-    type: { 
-      type: String, 
+    readBy: [{ type: Schema.Types.ObjectId, ref: "User" }],
+    deletedBy: [{ type: Schema.Types.ObjectId, ref: "User" }],
+    type: {
+      type: String,
       enum: ["INFO", "WARNING", "SUCCESS"],
-      default: "INFO"
+      default: "INFO",
     },
   },
   { timestamps: true }
 );
 
-export default mongoose.models.Notification ||
+NotificationSchema.index({ organizationId: 1, recipientId: 1, createdAt: -1 });
+NotificationSchema.index({ organizationId: 1, targetRole: 1, createdAt: -1 });
+NotificationSchema.index({ recipientId: 1, createdAt: -1 });
+NotificationSchema.index({ relatedId: 1 });
+
+export default (mongoose.models.Notification as mongoose.Model<INotification>) ||
   mongoose.model<INotification>("Notification", NotificationSchema);

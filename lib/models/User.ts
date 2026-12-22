@@ -7,15 +7,13 @@ export interface IUser extends Document {
   password?: string;
   role: "DEVELOPER" | "ADMIN" | "USER";
   organizationId?: mongoose.Types.ObjectId;
-  accountNumber?: string;
+  accountNumber: string;
   phoneNumber?: string;
   committeeRole?: "Adhyaksha" | "Upadhyaksha" | "Sachib" | "Sadasya";
   isLoanApprover: boolean;
   isSecondaryAdmin: boolean;
   isActive: boolean;
   advanceBalance: number;
-  
-  // New Fields
   dateOfBirth?: Date;
   isMinor: boolean;
   guardianId?: mongoose.Types.ObjectId;
@@ -28,22 +26,26 @@ export interface IUser extends Document {
     state?: string;
     zip?: string;
   };
-  familyMembers: { 
-    memberId: mongoose.Types.ObjectId; 
-    relationship: string; 
+  familyMembers: {
+    memberId: mongoose.Types.ObjectId;
+    relationship: string;
   }[];
   allowFamilySwitch: boolean;
-  
+  notificationPrefs?: {
+    push: boolean;
+    sms: boolean;
+    email: boolean;
+  };
   createdAt: Date;
   updatedAt: Date;
 }
 
 const UserSchema: Schema = new Schema(
   {
-    name: { type: String, required: true },
-    nickname: { type: String },
+    name: { type: String, required: true, trim: true },
+    nickname: { type: String, trim: true },
     email: { type: String, required: true, unique: true, lowercase: true, trim: true },
-    password: { type: String },
+    password: { type: String, select: false },
     role: {
       type: String,
       enum: ["DEVELOPER", "ADMIN", "USER"],
@@ -51,7 +53,7 @@ const UserSchema: Schema = new Schema(
     },
     organizationId: { type: Schema.Types.ObjectId, ref: "Organization" },
     accountNumber: { type: String, required: true, unique: true, trim: true },
-    phoneNumber: { type: String },
+    phoneNumber: { type: String, trim: true },
     committeeRole: {
       type: String,
       enum: ["Adhyaksha", "Upadhyaksha", "Sachib", "Sadasya"],
@@ -60,8 +62,6 @@ const UserSchema: Schema = new Schema(
     isSecondaryAdmin: { type: Boolean, default: false },
     isActive: { type: Boolean, default: true },
     advanceBalance: { type: Number, default: 0 },
-
-    // New Fields Implementation
     dateOfBirth: { type: Date },
     isMinor: { type: Boolean, default: false },
     guardianId: { type: Schema.Types.ObjectId, ref: "User" },
@@ -81,13 +81,18 @@ const UserSchema: Schema = new Schema(
       },
     ],
     allowFamilySwitch: { type: Boolean, default: false },
+    notificationPrefs: {
+      push: { type: Boolean, default: true },
+      sms: { type: Boolean, default: true },
+      email: { type: Boolean, default: true },
+    },
   },
   { timestamps: true }
 );
 
-if (mongoose.models.User) {
-  delete (mongoose.models as any).User;
-}
+UserSchema.index({ organizationId: 1, role: 1, isActive: 1 });
+UserSchema.index({ organizationId: 1, name: 1 });
+UserSchema.index({ guardianId: 1 });
 
-const User = mongoose.model<IUser>("User", UserSchema);
-export default User;
+export default (mongoose.models.User as mongoose.Model<IUser>) ||
+  mongoose.model<IUser>("User", UserSchema);

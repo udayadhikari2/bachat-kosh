@@ -1,17 +1,64 @@
 import mongoose, { Schema, Document } from "mongoose";
 
+export interface ILoanPayment {
+  _id?: mongoose.Types.ObjectId;
+  date: Date;
+  amount: number;
+  type:
+    | "INTEREST"
+    | "PRINCIPAL"
+    | "PENALTY"
+    | "RENEWAL"
+    | "SERVICE_CHARGE"
+    | "ADVANCE"
+    | "ORGANIZATION";
+  proof?: string;
+  verified: boolean;
+}
+
+export interface ILoanRenewal {
+  _id?: mongoose.Types.ObjectId;
+  date: Date;
+  renewalAmount: number;
+  extensionDays: number;
+  prevDueDate?: Date;
+  newDueDate: Date;
+  adminId: mongoose.Types.ObjectId;
+}
+
+export interface ISettledSnapshot {
+  settledAt: Date;
+  lockedAt: Date;
+  finalBaseInterest: number;
+  finalPenaltyInterest: number;
+  finalServiceCharge: number;
+  finalRenewal: number;
+  waivedAmount: number;
+  waiverReason?: string;
+  settledBy?: mongoose.Types.ObjectId;
+}
+
 export interface ILoan extends Document {
   userId: mongoose.Types.ObjectId;
   organizationId: mongoose.Types.ObjectId;
   principalAmount: number;
   balanceAmount: number;
   reason: string;
-  interestRate: number; // Annual Rate (e.g., 12)
-  penaltyRate: number; // Rate applied after deadline (e.g., 20)
-  serviceCharge: number; // Percentage initially
-  serviceChargeAmount: number; // Calculated flat amount
+  interestRate: number;
+  penaltyRate: number;
+  serviceCharge: number;
+  serviceChargeAmount: number;
   renewalAmount: number;
-  status: "PENDING" | "APPROVED" | "VERIFIED" | "ACTIVE" | "COMPLETED" | "REJECTED" | "OVERDUE" | "DELETED";
+  useCustomRates?: boolean;
+  status:
+    | "PENDING"
+    | "APPROVED"
+    | "VERIFIED"
+    | "ACTIVE"
+    | "COMPLETED"
+    | "REJECTED"
+    | "OVERDUE"
+    | "DELETED";
   approvedByIds: mongoose.Types.ObjectId[];
   verifiedById?: mongoose.Types.ObjectId;
   activatedAt?: Date;
@@ -19,6 +66,11 @@ export interface ILoan extends Document {
   completedAt?: Date;
   deletedAt?: Date;
   deletedById?: mongoose.Types.ObjectId;
+  isArchived?: boolean;
+  archivedAt?: Date;
+  rejectionReason?: string;
+  waivedAmount?: number;
+  settledSnapshot?: ISettledSnapshot;
   serviceChargeReversed: boolean;
   interestPaid: number;
   principalPaid: number;
@@ -29,21 +81,8 @@ export interface ILoan extends Document {
   renewalCount: number;
   isOutflowRecorded: boolean;
   bankCharge: number;
-  payments: {
-    date: Date;
-    amount: number;
-    type: "INTEREST" | "PRINCIPAL" | "PENALTY" | "RENEWAL" | "SERVICE_CHARGE" | "ADVANCE" | "ORGANIZATION";
-    proof?: string;
-    verified: boolean;
-  }[];
-  renewalHistory: {
-    date: Date;
-    renewalAmount: number;
-    extensionDays: number;
-    prevDueDate?: Date;
-    newDueDate: Date;
-    adminId: mongoose.Types.ObjectId;
-  }[];
+  payments: ILoanPayment[];
+  renewalHistory: ILoanRenewal[];
   createdAt: Date;
   updatedAt: Date;
 }
@@ -64,6 +103,7 @@ const LoanSchema: Schema = new Schema(
     serviceCharge: { type: Number, default: 0.5 },
     serviceChargeAmount: { type: Number, default: 0 },
     renewalAmount: { type: Number, default: 0 },
+    useCustomRates: { type: Boolean, default: false },
     status: {
       type: String,
       enum: ["PENDING", "APPROVED", "VERIFIED", "ACTIVE", "COMPLETED", "REJECTED", "OVERDUE", "DELETED"],
@@ -76,6 +116,21 @@ const LoanSchema: Schema = new Schema(
     completedAt: { type: Date },
     deletedAt: { type: Date },
     deletedById: { type: Schema.Types.ObjectId, ref: "User" },
+    isArchived: { type: Boolean, default: false },
+    archivedAt: { type: Date },
+    rejectionReason: { type: String },
+    waivedAmount: { type: Number, default: 0 },
+    settledSnapshot: {
+      settledAt: { type: Date },
+      lockedAt: { type: Date },
+      finalBaseInterest: { type: Number },
+      finalPenaltyInterest: { type: Number },
+      finalServiceCharge: { type: Number },
+      finalRenewal: { type: Number },
+      waivedAmount: { type: Number },
+      waiverReason: { type: String },
+      settledBy: { type: Schema.Types.ObjectId, ref: "User" },
+    },
     serviceChargeReversed: { type: Boolean, default: false },
     interestPaid: { type: Number, default: 0 },
     principalPaid: { type: Number, default: 0 },
@@ -92,7 +147,15 @@ const LoanSchema: Schema = new Schema(
         amount: { type: Number, required: true },
         type: {
           type: String,
-          enum: ["INTEREST", "PRINCIPAL", "PENALTY", "RENEWAL", "SERVICE_CHARGE", "ADVANCE", "ORGANIZATION"],
+          enum: [
+            "INTEREST",
+            "PRINCIPAL",
+            "PENALTY",
+            "RENEWAL",
+            "SERVICE_CHARGE",
+            "ADVANCE",
+            "ORGANIZATION",
+          ],
           required: true,
         },
         proof: { type: String },
@@ -113,10 +176,10 @@ const LoanSchema: Schema = new Schema(
   { timestamps: true }
 );
 
-// Dev-safe model export: ensure schema updates are picked up
-if (process.env.NODE_ENV === "development" && mongoose.models.Loan) {
-  delete mongoose.models.Loan;
-}
+LoanSchema.index({ organizationId: 1, status: 1, isArchived: 1 });
+LoanSchema.index({ organizationId: 1, activatedAt: 1 });
+LoanSchema.index({ organizationId: 1, "payments.date": 1 });
+LoanSchema.index({ userId: 1, status: 1, createdAt: -1 });
 
-export default mongoose.models.Loan ||
+export default (mongoose.models.Loan as mongoose.Model<ILoan>) ||
   mongoose.model<ILoan>("Loan", LoanSchema);

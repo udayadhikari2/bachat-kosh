@@ -4,9 +4,9 @@ export interface IAdminAudit extends Document {
   adminId: string;
   organizationId: string;
   action: string;
-  previousValues: any;
-  newValues: any;
-  status: string;
+  previousValues?: unknown;
+  newValues?: unknown;
+  status: "PENDING" | "SUCCESS" | "FAILED";
   ip?: string;
   createdAt: Date;
 }
@@ -24,5 +24,8 @@ const AdminAuditSchema: Schema = new Schema(
   { timestamps: true }
 );
 
-export default mongoose.models.AdminAudit ||
+AdminAuditSchema.index({ organizationId: 1, createdAt: -1 });
+AdminAuditSchema.index({ adminId: 1, createdAt: -1 });
+
+export default (mongoose.models.AdminAudit as mongoose.Model<IAdminAudit>) ||
   mongoose.model<IAdminAudit>("AdminAudit", AdminAuditSchema);

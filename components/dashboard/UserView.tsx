@@ -1,175 +1,257 @@
 "use client";
 
-import { useState, useEffect } from "react";
-import { useSearchParams, useRouter } from "next/navigation";
+import { Suspense, useEffect, useMemo, useState } from "react";
 import { useSession } from "next-auth/react";
-import { PiggyBank } from "lucide-react";
-import toast from "react-hot-toast";
-
-// Sub-components
+import { useSearchParams } from "next/navigation";
+import { AlertCircle, ArrowLeftRight, RefreshCw, Users } from "lucide-react";
 import MemberHomeTab from "./member/MemberHomeTab";
 import MemberDepositTab from "./member/MemberDepositTab";
 import MemberLoansTab from "./member/MemberLoansTab";
+import MemberReportsTab from "./member/MemberReportsTab";
 import MemberSettingsTab from "./member/MemberSettingsTab";
+import SubmitDepositForm, { type SwitchableAccount } from "./SubmitDepositForm";
+import { TableSkeleton, formatRs } from "@/components/ui/Primitives";
+import {
+  useInvalidateFinance,
+  useMemberDashboardQuery,
+} from "@/hooks/queries/useDashboardQueries";
 
-// Form Overlays
-import SubmitDepositForm from "./SubmitDepositForm";
-
-// Server Actions
-import { getMemberActivity } from "@/lib/actions/member";
-import { getOrganization } from "@/lib/actions/organization";
-import { getCurrentNepaliDate } from "@/lib/utils/nepali-date";
-
-export default function UserView() {
+function UserViewInner() {
   const { data: session } = useSession();
-  const sessionUser = session?.user as any;
-
-  const router = useRouter();
   const searchParams = useSearchParams();
+  const sessionUser = session?.user as
+    | {
+        id?: string;
+        name?: string;
+        accountNumber?: string;
+        organizationId?: string;
+        isMinor?: boolean;
+      }
+    | undefined;
+
   const activeTab = searchParams.get("tab") || "home";
+  const [activeUserId, setActiveUserId] = useState<string>("");
+  const [depositModalOpen, setDepositModalOpen] = useState(false);
+  const [depositDefaultMonth, setDepositDefaultMonth] = useState<string | undefined>(undefined);
 
-  // Active Profile State (Defaults to logged-in parent user)
-  const [activeUserId, setActiveUserId] = useState("");
-  const [switchingUser, setSwitchingUser] = useState(false);
-  const [memberData, setMemberData] = useState<any>(null);
-  const [orgConfig, setOrgConfig] = useState<any>(null);
-  const [loading, setLoading] = useState(true);
-  const [refreshTrigger, setRefreshTrigger] = useState(0);
-
-  // Centralized Modal States (for Home Tab Quick Actions)
-  const [showDepositModal, setShowDepositModal] = useState(false);
-
-  // Current Nepali Month string (e.g., "Chaitra 2080")
-  const [currentNepaliMonth, setCurrentNepaliMonth] = useState("");
-
+  // Only initialize once so browser tab-focus session refreshes never reset a switched family profile
   useEffect(() => {
-    if (sessionUser?.id) {
+    if (!activeUserId && sessionUser?.id) {
       setActiveUserId(sessionUser.id);
     }
-    const bsDate = getCurrentNepaliDate();
-    setCurrentNepaliMonth(`${bsDate.monthName} ${bsDate.year}`);
-  }, [sessionUser]);
+  }, [activeUserId, sessionUser?.id]);
 
-  const loadData = async (targetId: string) => {
-    if (!targetId) return;
-    setLoading(true);
-    try {
-      const res = await getMemberActivity(targetId);
-      if (res.success && res.data) {
-        setMemberData(res.data);
-        
-        // Fetch Organization Config once we have organizationId
-        const orgId = res.data.user?.organizationId;
-        if (orgId) {
-          const orgRes = await getOrganization(orgId);
-          if (orgRes.success) {
-            setOrgConfig({ ...orgRes.data.config, financials: orgRes.data.financials });
-          }
-        }
-      } else {
-        toast.error(res.error || "Failed to load account activity");
-      }
-    } catch {
-      toast.error("Failed to load account activity");
-    } finally {
-      setLoading(false);
-      setSwitchingUser(false);
+  const effectiveUserId = activeUserId || sessionUser?.id;
+
+  // Keep primary user's data cached so the global linked-account switcher stays visible on every profile!
+  const { data: primaryData } = useMemberDashboardQuery(
+    sessionUser?.id,
+    Boolean(sessionUser?.id)
+  );
+  const { data, isLoading, isError, refetch } = useMemberDashboardQuery(
+    effectiveUserId,
+    Boolean(effectiveUserId)
+  );
+  const invalidateFinance = useInvalidateFinance();
+
+  const switchableAccounts = useMemo<SwitchableAccount[]>(() => {
+    if (sessionUser?.isMinor) return [];
+    const primaryUser = primaryData?.user;
+    if (!primaryUser?._id) return [];
+
+    const list: SwitchableAccount[] = [
+      {
+        _id: primaryUser._id,
+        name: primaryUser.name,
+        accountNumber: primaryUser.accountNumber,
+        advanceBalance: primaryUser.advanceBalance,
+        profileImage: primaryUser.profileImage,
+        relationship: "My Account",
+      },
+    ];
+
+    for (const f of primaryUser.familyMembers || []) {
+      const m = f.memberId;
+      if (!m?._id) continue;
+      if (!m.isMinor && !m.allowFamilySwitch) continue;
+      if (list.some((x) => x._id === m._id)) continue;
+      list.push({
+        _id: m._id,
+        name: m.name,
+        accountNumber: m.accountNumber,
+        advanceBalance: m.advanceBalance,
+        profileImage: m.profileImage,
+        isMinor: m.isMinor,
+        allowFamilySwitch: m.allowFamilySwitch,
+        relationship: f.relationship || (m.isMinor ? "Minor" : "Family"),
+      });
     }
+    return list;
+  }, [primaryData?.user, sessionUser?.isMinor]);
+
+  const isSwitchedProfile = Boolean(
+    sessionUser?.id && activeUserId && activeUserId !== sessionUser.id
+  );
+
+  const openDepositModal = (month?: string) => {
+    setDepositDefaultMonth(month);
+    setDepositModalOpen(true);
   };
 
-  const handleActiveUserChange = (newUserId: string) => {
-    if (newUserId === activeUserId) return;
-    setSwitchingUser(true);
-    setActiveUserId(newUserId);
-    router.push(`/dashboard?tab=home`);
-  };
+  if (isLoading && !data) {
+    return (
+      <div className="space-y-4">
+        <div className="h-24 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 animate-pulse" />
+        <TableSkeleton rows={4} />
+      </div>
+    );
+  }
 
-  useEffect(() => {
-    if (activeUserId) {
-      loadData(activeUserId);
-    }
-  }, [activeUserId, refreshTrigger]);
-
-  const handleRefresh = () => {
-    setRefreshTrigger((prev) => prev + 1);
-  };
-
-  const handleTabChange = (tab: string) => {
-    router.push(`/dashboard?tab=${tab}`);
-  };
-
-  const showLoader = switchingUser || (loading && !memberData);
+  if (isError || !data) {
+    return (
+      <div className="max-w-md mx-auto mt-12 p-6 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-center space-y-3">
+        <AlertCircle className="w-8 h-8 text-rose-500 mx-auto" />
+        <h2 className="text-base font-bold text-slate-900 dark:text-white">
+          Unable to load your dashboard
+        </h2>
+        <p className="text-sm text-slate-500 dark:text-slate-400">
+          Please check your connection and try again.
+        </p>
+        <button
+          type="button"
+          onClick={() => refetch()}
+          className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-emerald-600 text-white text-sm font-semibold cursor-pointer"
+        >
+          <RefreshCw className="w-4 h-4" />
+          Retry
+        </button>
+      </div>
+    );
+  }
 
   return (
-    <div className="space-y-6">
-      {showLoader ? (
-        <div className="min-h-[60vh] flex flex-col items-center justify-center gap-4 transition-all duration-300">
-          <div className="relative">
-            <div className="w-16 h-16 rounded-full border-4 border-emerald-500/10 border-t-emerald-500 animate-spin" />
-            <div className="absolute inset-0 flex items-center justify-center">
-              <PiggyBank className="w-6 h-6 text-emerald-400 animate-pulse" />
-            </div>
+    <div className="space-y-5">
+      {/* Persistent Global Linked Account Switcher (Visible on every tab whenever linked accounts exist!) */}
+      {switchableAccounts.length > 1 && (
+        <div className="no-print rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-3 shadow-xs flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2 text-xs font-bold text-slate-600 dark:text-slate-300 shrink-0">
+            <Users className="w-4 h-4 text-emerald-600" />
+            <span>Linked Accounts:</span>
           </div>
-          <p className="text-[10px] font-black text-slate-400 uppercase tracking-widest mt-2 animate-bounce">
-            Switching Member Account...
-          </p>
-        </div>
-      ) : (
-        <div>
-          {activeTab === "home" && memberData && (
-            <MemberHomeTab
-              memberData={memberData}
-              orgConfig={orgConfig}
-              currentNepaliMonth={currentNepaliMonth}
-              onTabChange={handleTabChange}
-              onOpenDeposit={() => setShowDepositModal(true)}
-              onOpenTransfer={() => handleTabChange("deposit")} // routes to deposit tab
-              onOpenLoanRequest={() => handleTabChange("loans")} // routes to loans tab
-              onOpenLoanRepay={(loanId) => router.push(`/dashboard?tab=loans${loanId ? `&loanId=${loanId}` : ""}`)}
-            />
-          )}
-
-          {activeTab === "deposit" && memberData && (
-            <MemberDepositTab
-              memberData={memberData}
-              orgConfig={orgConfig}
-              currentNepaliMonth={currentNepaliMonth}
-              onOpenDepositForm={() => setShowDepositModal(true)}
-              onRefresh={handleRefresh}
-            />
-          )}
-
-          {activeTab === "loans" && memberData && (
-            <MemberLoansTab
-              memberData={memberData}
-              orgConfig={orgConfig}
-              onRefresh={handleRefresh}
-            />
-          )}
-
-          {activeTab === "settings" && memberData && (
-            <MemberSettingsTab
-              memberData={memberData}
-              activeUserId={activeUserId}
-              onChangeActiveUser={handleActiveUserChange}
-              onRefresh={handleRefresh}
-            />
+          <div className="flex flex-wrap items-center gap-2 flex-1">
+            {switchableAccounts.map((acc) => {
+              const active = effectiveUserId === acc._id;
+              return (
+                <button
+                  key={acc._id}
+                  type="button"
+                  onClick={() => setActiveUserId(acc._id)}
+                  className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-xl text-xs font-semibold border transition-all cursor-pointer ${
+                    active
+                      ? "bg-emerald-600 text-white border-emerald-600 shadow-xs"
+                      : "bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:border-emerald-400"
+                  }`}
+                >
+                  <span className="truncate max-w-[140px]">{acc.name}</span>
+                  <span
+                    className={`px-1.5 py-0.5 rounded-md text-[10px] font-bold ${
+                      active
+                        ? "bg-white/20 text-white"
+                        : "bg-slate-200/70 dark:bg-slate-800 text-slate-600 dark:text-slate-400"
+                    }`}
+                  >
+                    {acc.relationship}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+          {isSwitchedProfile && sessionUser?.id && (
+            <button
+              type="button"
+              onClick={() => setActiveUserId(sessionUser.id!)}
+              className="inline-flex items-center gap-1 text-xs font-semibold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer shrink-0"
+            >
+              <ArrowLeftRight className="w-3.5 h-3.5" />
+              Back to Mine
+            </button>
           )}
         </div>
       )}
 
-      {/* Submit Monthly Deposit modal */}
-      {showDepositModal && (
+      {isSwitchedProfile && (
+        <div className="no-print flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 rounded-xl bg-indigo-50 dark:bg-indigo-500/15 border border-indigo-200 dark:border-indigo-500/30 text-xs text-indigo-900 dark:text-indigo-200">
+          <span>
+            Acting on linked profile: <strong>{data.user?.name}</strong> (#
+            {data.user?.accountNumber}) • Advance Credit:{" "}
+            <strong className="tabular-nums">{formatRs(data.user?.advanceBalance || 0)}</strong>
+          </span>
+        </div>
+      )}
+
+      {activeTab === "home" && (
+        <MemberHomeTab
+          memberData={data}
+          organization={data.organization}
+          onOpenDeposit={openDepositModal}
+        />
+      )}
+
+      {activeTab === "deposit" && (
+        <MemberDepositTab
+          memberData={data}
+          organization={data.organization}
+          onOpenDeposit={openDepositModal}
+          onRefresh={invalidateFinance}
+        />
+      )}
+
+      {activeTab === "loans" && (
+        <MemberLoansTab
+          memberData={data}
+          organization={data.organization}
+          onRefresh={invalidateFinance}
+        />
+      )}
+
+      {activeTab === "reports" && (
+        <MemberReportsTab
+          activeUserId={effectiveUserId || ""}
+          organization={data.organization}
+        />
+      )}
+
+      {activeTab === "settings" && (
+        <MemberSettingsTab
+          memberData={data}
+          activeUserId={effectiveUserId || ""}
+          onSwitchAccount={(uid) => setActiveUserId(uid)}
+          onRefresh={invalidateFinance}
+        />
+      )}
+
+      {depositModalOpen && (
         <SubmitDepositForm
-          memberData={memberData}
-          onClose={() => {
-            setShowDepositModal(false);
-            handleRefresh();
+          open={depositModalOpen}
+          memberData={data}
+          organization={data.organization}
+          linkedAccounts={switchableAccounts}
+          defaultMonth={depositDefaultMonth}
+          onClose={() => setDepositModalOpen(false)}
+          onSuccess={() => {
+            setDepositModalOpen(false);
+            invalidateFinance();
           }}
-          currentMonth={currentNepaliMonth}
-          defaultAmount={orgConfig?.monthlyDepositAmount || 1000}
         />
       )}
     </div>
+  );
+}
+
+export default function UserView() {
+  return (
+    <Suspense fallback={<TableSkeleton rows={4} />}>
+      <UserViewInner />
+    </Suspense>
   );
 }
