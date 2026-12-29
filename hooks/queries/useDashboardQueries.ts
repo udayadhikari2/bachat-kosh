@@ -72,6 +72,7 @@ export function useDepositsQuery(
     orgId?: string;
     month?: string;
     status?: string;
+    sortBy?: "renewal_soonest" | "outstanding_desc" | "disbursed_newest" | "borrower_asc";
     search?: string;
     page?: number;
     limit?: number;
@@ -126,6 +127,7 @@ export function useLoansQuery(
     orgId?: string;
     tab?: "active" | "history";
     status?: string;
+    sortBy?: "renewal_soonest" | "outstanding_desc" | "disbursed_newest" | "borrower_asc";
     search?: string;
     page?: number;
     limit?: number;

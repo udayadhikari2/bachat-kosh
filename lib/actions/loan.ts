@@ -51,12 +51,19 @@ import {
 
 const USER_SHORT_FIELDS = "name email accountNumber profileImage advanceBalance phoneNumber";
 
+export type LoanSortOption =
+  | "renewal_soonest"
+  | "outstanding_desc"
+  | "disbursed_newest"
+  | "borrower_asc";
+
 export async function getLoans(params: {
   organizationId: string;
   page?: number;
   limit?: number;
   search?: string;
   status?: string;
+  sortBy?: LoanSortOption;
 }) {
   try {
     const actor = await requireSession();
@@ -104,24 +111,65 @@ export async function getLoans(params: {
     }
 
     const skip = (page - 1) * limit;
-    const [loans, total] = await Promise.all([
-      Loan.find(query)
-        .populate("userId", USER_SHORT_FIELDS)
-        .populate("approvedByIds", "name accountNumber")
-        .sort({ activatedAt: 1, createdAt: -1 })
-        .skip(skip)
-        .limit(limit)
-        .lean(),
-      Loan.countDocuments(query),
-    ]);
+    const sortBy: LoanSortOption =
+      params.sortBy === "outstanding_desc" ||
+      params.sortBy === "disbursed_newest" ||
+      params.sortBy === "borrower_asc"
+        ? params.sortBy
+        : "renewal_soonest";
 
-    const enriched = loans.map((loan) => ({
+    const allLoans = await Loan.find(query)
+      .populate("userId", USER_SHORT_FIELDS)
+      .populate("approvedByIds", "name accountNumber")
+      .lean();
+
+    const enrichedAll = allLoans.map((loan) => ({
       ...loan,
       stats: calculateLoanStats(loan, undefined, {
         defaultRenewalPeriod: renewalPeriod,
         rateHistory,
       }),
     }));
+
+    const isRunning = (status?: string) => status === "ACTIVE" || status === "OVERDUE";
+
+    enrichedAll.sort((a, b) => {
+      if (sortBy === "renewal_soonest") {
+        // Active & Overdue loans ALWAYS come first, sorted by LEAST days left to renewal (overdue at very top)
+        const aRun = isRunning(a.status);
+        const bRun = isRunning(b.status);
+        if (aRun && !bRun) return -1;
+        if (!aRun && bRun) return 1;
+        if (aRun && bRun) {
+          const diff = a.stats.daysRemaining - b.stats.daysRemaining;
+          if (diff !== 0) return diff;
+          return (b.stats.outstandingAmount || 0) - (a.stats.outstandingAmount || 0);
+        }
+        return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+      }
+
+      if (sortBy === "outstanding_desc") {
+        const diff =
+          (b.stats.outstandingAmount ?? b.balanceAmount ?? 0) -
+          (a.stats.outstandingAmount ?? a.balanceAmount ?? 0);
+        if (diff !== 0) return diff;
+        return a.stats.daysRemaining - b.stats.daysRemaining;
+      }
+
+      if (sortBy === "disbursed_newest") {
+        const aTime = new Date(a.activatedAt || a.createdAt).getTime();
+        const bTime = new Date(b.activatedAt || b.createdAt).getTime();
+        return bTime - aTime;
+      }
+
+      // borrower_asc
+      const aName = ((a.userId as unknown as { name?: string } | null)?.name || "").toLowerCase();
+      const bName = ((b.userId as unknown as { name?: string } | null)?.name || "").toLowerCase();
+      return aName.localeCompare(bName);
+    });
+
+    const total = enrichedAll.length;
+    const enriched = enrichedAll.slice(skip, skip + limit);
 
     return {
       success: true,

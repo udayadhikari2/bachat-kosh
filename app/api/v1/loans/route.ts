@@ -1,6 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
 import { requireSession, apiErrorResponse } from "@/lib/auth/guards";
-import { getFinancialHealth, getLoanHistory, getLoans } from "@/lib/actions/loan";
+import {
+  getFinancialHealth,
+  getLoanHistory,
+  getLoans,
+  type LoanSortOption,
+} from "@/lib/actions/loan";
 
 export async function GET(req: NextRequest) {
   try {
@@ -20,12 +25,13 @@ export async function GET(req: NextRequest) {
     const limit = Number(searchParams.get("limit") || 30);
     const search = searchParams.get("search") || undefined;
     const status = searchParams.get("status") || "all";
+    const sortBy = (searchParams.get("sortBy") || "renewal_soonest") as LoanSortOption;
     const includeArchived = searchParams.get("includeArchived") === "true";
 
     const [listRes, healthRes] = await Promise.all([
       tab === "history"
         ? getLoanHistory({ organizationId: orgId, page, limit, search, includeArchived })
-        : getLoans({ organizationId: orgId, page, limit, search, status }),
+        : getLoans({ organizationId: orgId, page, limit, search, status, sortBy }),
       getFinancialHealth(orgId),
     ]);
 

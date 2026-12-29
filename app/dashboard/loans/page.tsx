@@ -20,6 +20,7 @@ import {
   Eye,
   Receipt,
   UserCircle2,
+  ArrowUpDown,
 } from "lucide-react";
 import PageHeader from "@/components/dashboard/PageHeader";
 import LoanSettleModal from "@/components/dashboard/LoanSettleModal";
@@ -59,6 +60,9 @@ export default function LoansPage() {
 
   const [tab, setTab] = useState<"active" | "history">("active");
   const [statusFilter, setStatusFilter] = useState("all");
+  const [sortBy, setSortBy] = useState<
+    "renewal_soonest" | "outstanding_desc" | "disbursed_newest" | "borrower_asc"
+  >("renewal_soonest");
   const [onlyPendingReceipts, setOnlyPendingReceipts] = useState(false);
   const [search, setSearch] = useState("");
   const [page, setPage] = useState(1);
@@ -67,6 +71,7 @@ export default function LoansPage() {
   const { data, isLoading, isFetching } = useLoansQuery({
     tab,
     status: statusFilter,
+    sortBy: tab === "active" ? sortBy : undefined,
     search: search.trim() || undefined,
     page,
     limit: pageSize,
@@ -82,6 +87,16 @@ export default function LoansPage() {
   const loans = onlyPendingReceipts ? pendingReceiptLoans : rawLoans;
   const pagination = data?.pagination;
   const health = data?.health;
+
+  // 2-tier renewal urgency row highlighting (Light Red: overdue or <= 7d left; Slight Red: 8–30d left)
+  const getRenewalRowTone = (loan: any) => {
+    if (loan.status !== "ACTIVE" && loan.status !== "OVERDUE") return "normal" as const;
+    const rem = loan.stats?.daysRemaining;
+    if (typeof rem !== "number") return "normal" as const;
+    if (rem <= 7) return "critical" as const; // Light red (overdue or <= 7 days to renewal)
+    if (rem <= 30) return "warning" as const; // Slight red (8–30 days to renewal)
+    return "normal" as const;
+  };
 
   // Modals
   const [settleLoanTarget, setSettleLoanTarget] = useState<any | null>(null);
@@ -343,6 +358,24 @@ export default function LoansPage() {
                 <option value="OVERDUE">Overdue</option>
               </select>
 
+              <div className="relative inline-flex items-center">
+                <ArrowUpDown className="w-3.5 h-3.5 text-slate-400 absolute left-3 pointer-events-none" />
+                <select
+                  aria-label="Sort loans"
+                  value={sortBy}
+                  onChange={(e) => {
+                    setSortBy(e.target.value as typeof sortBy);
+                    setPage(1);
+                  }}
+                  className="h-9 pl-8 pr-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold cursor-pointer"
+                >
+                  <option value="renewal_soonest">Sort: Renewal Due Soonest (Least Days Left)</option>
+                  <option value="outstanding_desc">Sort: Highest Outstanding Balance</option>
+                  <option value="disbursed_newest">Sort: Newest Disbursed First</option>
+                  <option value="borrower_asc">Sort: Borrower Name (A → Z)</option>
+                </select>
+              </div>
+
               <button
                 type="button"
                 onClick={() => setOnlyPendingReceipts((v) => !v)}
@@ -392,6 +425,21 @@ export default function LoansPage() {
 
       {/* Loans Table */}
       <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xs overflow-hidden">
+        {tab === "active" && loans.length > 0 && (
+          <div className="px-4 py-2 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600 dark:text-slate-400">
+            <span className="font-semibold">Renewal Priority Color Guide:</span>
+            <div className="flex flex-wrap items-center gap-3">
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-3 h-3 rounded bg-rose-200 dark:bg-rose-500/40 border border-rose-400 inline-block" />
+                <strong className="text-rose-700 dark:text-rose-300">Light Red:</strong> Overdue or ≤ 7 days left
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-3 h-3 rounded bg-rose-50 dark:bg-rose-500/15 border border-rose-200 dark:border-rose-500/40 inline-block" />
+                <strong className="text-rose-600/90 dark:text-rose-300/80">Slight Red:</strong> 8–30 days left
+              </span>
+            </div>
+          </div>
+        )}
         {isLoading ? (
           <TableSkeleton rows={6} />
         ) : loans.length === 0 ? (
@@ -405,8 +453,15 @@ export default function LoansPage() {
             <div className={`md:hidden divide-y divide-slate-200 dark:divide-slate-800 ${isFetching ? "opacity-75" : ""}`}>
               {loans.map((loan: any) => {
                 const st = loan.stats;
+                const tone = getRenewalRowTone(loan);
+                const cardToneCls =
+                  tone === "critical"
+                    ? "bg-rose-100/75 dark:bg-rose-500/20 border-l-4 border-l-rose-500"
+                    : tone === "warning"
+                      ? "bg-rose-50/75 dark:bg-rose-500/10 border-l-4 border-l-rose-300 dark:border-l-rose-400/60"
+                      : "";
                 return (
-                  <div key={loan._id} className="p-4 space-y-2.5">
+                  <div key={loan._id} className={`p-4 space-y-2.5 ${cardToneCls}`}>
                     <div className="flex items-start justify-between gap-2">
                       <div className="flex items-center gap-2.5 min-w-0">
                         <MemberAvatar
@@ -565,10 +620,17 @@ export default function LoansPage() {
               <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-sm">
                 {loans.map((loan: any) => {
                   const st = loan.stats;
+                  const tone = getRenewalRowTone(loan);
+                  const rowToneCls =
+                    tone === "critical"
+                      ? "bg-rose-100/75 hover:bg-rose-100 dark:bg-rose-500/20 dark:hover:bg-rose-500/25 border-l-4 border-l-rose-500"
+                      : tone === "warning"
+                        ? "bg-rose-50/70 hover:bg-rose-50 dark:bg-rose-500/10 dark:hover:bg-rose-500/15 border-l-4 border-l-rose-300 dark:border-l-rose-400/60"
+                        : "hover:bg-slate-50/80 dark:hover:bg-slate-800/40";
                   return (
                     <tr
                       key={loan._id}
-                      className="hover:bg-slate-50/80 dark:hover:bg-slate-800/40 transition-colors"
+                      className={`${rowToneCls} transition-colors`}
                     >
                       <td className="px-3 py-3 w-[195px] max-w-[195px]">
                         <div className="flex items-center gap-2 min-w-0">
