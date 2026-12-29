@@ -147,6 +147,78 @@ export async function updateOrganization(id: string, formData: FormData) {
   }
 }
 
+/**
+ * Uploads the Organization's System & PWA Logo (displayed in Sidebar, Member Header,
+ * Login page, Browser Favicon, PWA Home Screen App Icon, and optionally Email Templates).
+ */
+export async function uploadOrganizationLogo(formData: FormData) {
+  try {
+    const requestedOrgId = (formData.get("organizationId") as string) || undefined;
+    const { organizationId } = await requireOrgAdmin(requestedOrgId, {
+      allowSecondary: false,
+      allowDeveloper: true,
+    });
+    const file = formData.get("logo") as File | null;
+    if (!file || !(file instanceof File) || file.size <= 0) {
+      return {
+        success: false as const,
+        error: "Please select a valid square logo image (PNG, JPG, or WebP, max 5 MB).",
+      };
+    }
+
+    const uploadedUrl = await uploadValidatedImage(file, {
+      organizationId,
+      category: "logos",
+    });
+    if (!uploadedUrl) {
+      return {
+        success: false as const,
+        error: "Logo upload failed. Check image format (PNG/JPG/WebP) and size (max 5 MB).",
+      };
+    }
+
+    const syncEmailLogo = formData.get("syncEmailLogo") !== "false";
+    await connectDB();
+
+    const setFields: Record<string, unknown> = { logoUrl: uploadedUrl };
+    if (syncEmailLogo) {
+      setFields["emailTemplateConfig.logoUrl"] = uploadedUrl;
+    }
+
+    await Organization.findByIdAndUpdate(organizationId, { $set: setFields });
+
+    revalidatePath("/");
+    revalidatePath("/login");
+    revalidatePath("/dashboard");
+    revalidatePath("/dashboard/settings");
+    revalidatePath("/manifest.webmanifest");
+    return { success: true as const, logoUrl: uploadedUrl };
+  } catch (error) {
+    return actionErrorResponse(error);
+  }
+}
+
+export async function removeOrganizationLogo(organizationId?: string) {
+  try {
+    const { organizationId: scopedOrgId } = await requireOrgAdmin(organizationId, {
+      allowSecondary: false,
+      allowDeveloper: true,
+    });
+    await connectDB();
+    await Organization.findByIdAndUpdate(scopedOrgId, {
+      $set: { logoUrl: "" },
+    });
+    revalidatePath("/");
+    revalidatePath("/login");
+    revalidatePath("/dashboard");
+    revalidatePath("/dashboard/settings");
+    revalidatePath("/manifest.webmanifest");
+    return { success: true as const };
+  } catch (error) {
+    return actionErrorResponse(error);
+  }
+}
+
 export async function updateOrganizationNotificationSettings(
   id: string,
   settings: {

@@ -6,6 +6,8 @@ import { QueryProvider } from "@/components/providers/QueryProvider";
 import { ThemeProvider } from "@/components/providers/ThemeProvider";
 import { PwaManager } from "@/components/pwa/PwaManager";
 import { Toaster } from "react-hot-toast";
+import connectDB from "@/lib/db";
+import Organization from "@/lib/models/Organization";
 
 const inter = Inter({
   variable: "--font-inter",
@@ -27,24 +29,55 @@ export const viewport: Viewport = {
   viewportFit: "cover",
 };
 
-export const metadata: Metadata = {
-  title: "Hamro Bachat | Community Finance Management",
-  description:
-    "Fast, transparent, and auditable finance management system for Nepali mutual funds and community savings cooperatives.",
-  applicationName: "Hamro Bachat",
-  appleWebApp: {
-    capable: true,
-    statusBarStyle: "default",
-    title: "Hamro Bachat",
-  },
-  icons: {
-    icon: [
-      { url: "/icons/icon-192x192.png", sizes: "192x192", type: "image/png" },
-      { url: "/icons/icon-512x512.png", sizes: "512x512", type: "image/png" },
-    ],
-    apple: [{ url: "/icons/apple-touch-icon.png", sizes: "180x180", type: "image/png" }],
-  },
-};
+export async function generateMetadata(): Promise<Metadata> {
+  let orgName = "Hamro Bachat";
+  let hasCustomLogo = false;
+  let version = 0;
+
+  try {
+    await connectDB();
+    const org = (await Organization.findOne({ isActive: { $ne: false } })
+      .sort({ createdAt: 1 })
+      .select("name logoUrl updatedAt")
+      .lean()) as { name?: string; logoUrl?: string; updatedAt?: Date } | null;
+    if (org?.name) orgName = org.name;
+    if (org?.logoUrl) {
+      hasCustomLogo = true;
+      version = org.updatedAt ? new Date(org.updatedAt).getTime() : 1;
+    }
+  } catch {
+    // Graceful default fallback during build
+  }
+
+  const iconUrl = hasCustomLogo ? `/api/branding/icon?v=${version}` : null;
+
+  return {
+    title: `${orgName} | Community Finance Management`,
+    description:
+      "Fast, transparent, and auditable finance management system for Nepali mutual funds and community savings cooperatives.",
+    applicationName: orgName,
+    appleWebApp: {
+      capable: true,
+      statusBarStyle: "default",
+      title: orgName,
+    },
+    icons: iconUrl
+      ? {
+          icon: [
+            { url: `${iconUrl}&size=192`, sizes: "192x192" },
+            { url: `${iconUrl}&size=512`, sizes: "512x512" },
+          ],
+          apple: [{ url: `${iconUrl}&size=180`, sizes: "180x180" }],
+        }
+      : {
+          icon: [
+            { url: "/icons/icon-192x192.png", sizes: "192x192", type: "image/png" },
+            { url: "/icons/icon-512x512.png", sizes: "512x512", type: "image/png" },
+          ],
+          apple: [{ url: "/icons/apple-touch-icon.png", sizes: "180x180", type: "image/png" }],
+        },
+  };
+}
 
 const themeInitScript = `
 (function() {

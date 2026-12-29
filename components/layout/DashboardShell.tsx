@@ -2,9 +2,10 @@
 
 import { Suspense, useState } from "react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
-import { Menu, Bell, Home, Wallet, HandCoins, FileBarChart, Settings, Landmark } from "lucide-react";
+import { Menu, Bell, Home, Wallet, HandCoins, FileBarChart, Settings } from "lucide-react";
 import Sidebar from "./Sidebar";
 import NotificationDrawer from "@/components/dashboard/NotificationDrawer";
+import { BrandLogo } from "@/components/ui/BrandLogo";
 import { ThemeToggle } from "@/components/ui/ThemeToggle";
 import { useNotificationsQuery } from "@/hooks/queries/useDashboardQueries";
 
@@ -114,9 +115,7 @@ export default function DashboardShell({
         <header className="no-print sticky top-0 z-30 h-16 bg-white/90 dark:bg-slate-900/90 backdrop-blur-md border-b border-slate-200 dark:border-slate-800">
           <div className="max-w-6xl mx-auto h-full px-4 sm:px-6 flex items-center justify-between gap-4">
             <div className="flex items-center gap-2.5 min-w-0">
-              <div className="w-9 h-9 rounded-xl bg-emerald-600 text-white flex items-center justify-center shadow-xs shrink-0">
-                <Landmark className="w-5 h-5" />
-              </div>
+              <BrandLogo size="md" />
               <div className="min-w-0">
                 <p className="text-sm font-extrabold text-slate-900 dark:text-white leading-tight truncate">
                   Hamro <span className="text-emerald-600 dark:text-emerald-400">Bachat</span>

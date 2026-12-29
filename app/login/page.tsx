@@ -19,6 +19,7 @@ import {
   ShieldCheck,
   RefreshCw,
 } from "lucide-react";
+import { BrandLogo } from "@/components/ui/BrandLogo";
 import { ThemeToggle } from "@/components/ui/ThemeToggle";
 
 function LoginForm() {
@@ -251,9 +252,13 @@ function LoginForm() {
 
       <div className="w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-8 rounded-2xl shadow-sm">
         <div className="text-center mb-7">
-          <div className="w-12 h-12 rounded-2xl bg-emerald-600 text-white flex items-center justify-center mx-auto mb-3 shadow-sm">
-            {activationStep ? <ShieldCheck className="w-6 h-6" /> : <Landmark className="w-6 h-6" />}
-          </div>
+          {activationStep ? (
+            <div className="w-12 h-12 rounded-2xl bg-emerald-600 text-white flex items-center justify-center mx-auto mb-3 shadow-sm">
+              <ShieldCheck className="w-6 h-6" />
+            </div>
+          ) : (
+            <BrandLogo size="lg" className="mx-auto mb-3" />
+          )}
           <h1 className="text-2xl font-extrabold text-slate-900 dark:text-white tracking-tight">
             {activationStep ? (
               <>Verify &amp; Activate Account</>

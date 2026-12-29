@@ -95,6 +95,8 @@ export interface IOrganization extends Document {
     bankName: string;
   };
   bankQr?: string;
+  /** Custom system & PWA logo URL (uploaded in Settings -> Organization Rules) */
+  logoUrl?: string;
   config: {
     monthlyDepositAmount: number;
     lateFee: number;
@@ -144,6 +146,7 @@ const OrganizationSchema: Schema = new Schema(
       bankName: { type: String, required: true, trim: true },
     },
     bankQr: { type: String },
+    logoUrl: { type: String, default: "" },
     config: {
       monthlyDepositAmount: { type: Number, default: 1000 },
       lateFee: { type: Number, default: 30 },

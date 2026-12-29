@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import { useSession } from "next-auth/react";
 import toast from "react-hot-toast";
-import { User as UserIcon, Lock, Building2, Palette, Save, Loader2, Sun, Moon, Bell, CalendarClock, ShieldCheck, Mail } from "lucide-react";
+import { User as UserIcon, Lock, Building2, Palette, Save, Loader2, Sun, Moon, Bell, CalendarClock, ShieldCheck, Mail, Upload, Trash2, Image as ImageIcon } from "lucide-react";
 import PageHeader from "@/components/dashboard/PageHeader";
 import { SyncAllButton } from "@/components/dashboard/SyncAllModal";
 import RateRevisionSection from "@/components/dashboard/RateRevisionSection";
@@ -11,12 +11,15 @@ import AuditLogSection from "@/components/dashboard/AuditLogSection";
 import SmtpSettingsSection from "@/components/dashboard/SmtpSettingsSection";
 import ChangeEmailCard from "@/components/security/ChangeEmailCard";
 import PasskeyManagerCard from "@/components/security/PasskeyManagerCard";
+import { BrandLogo, notifyBrandingUpdated } from "@/components/ui/BrandLogo";
 import { useTheme } from "@/components/providers/ThemeProvider";
 import { changeUserPassword, updateUser } from "@/lib/actions/user";
 import {
   getOrganization,
+  removeOrganizationLogo,
   updateOrganization,
   updateOrganizationNotificationSettings,
+  uploadOrganizationLogo,
 } from "@/lib/actions/organization";
 import { useInvalidateFinance } from "@/hooks/queries/useDashboardQueries";
 
@@ -69,6 +72,9 @@ export default function SettingsPage() {
     liquidityReservePercentage: 10,
   });
   const [savingOrg, setSavingOrg] = useState(false);
+  const [orgLogoUrl, setOrgLogoUrl] = useState("");
+  const [syncEmailLogo, setSyncEmailLogo] = useState(true);
+  const [uploadingSystemLogo, setUploadingSystemLogo] = useState(false);
   const [notifPolicy, setNotifPolicy] = useState({
     broadcastLoanDisbursedToAll: false,
     broadcastMonthlyReportPublished: true,
@@ -91,6 +97,7 @@ export default function SettingsPage() {
       getOrganization(user.organizationId).then((res) => {
         if (res.success && "data" in res && res.data) {
           const o = res.data;
+          setOrgLogoUrl(o.logoUrl || "");
           setOrgForm({
             name: o.name || "",
             bankName: o.bankDetails?.bankName || "",
@@ -168,6 +175,46 @@ export default function SettingsPage() {
       toast.success("Password updated successfully.");
     } finally {
       setSavingPass(false);
+    }
+  };
+
+  const handleUploadSystemLogo = async (file: File | null) => {
+    if (!file || !user?.organizationId) return;
+    setUploadingSystemLogo(true);
+    try {
+      const fd = new FormData();
+      fd.append("organizationId", user.organizationId);
+      fd.append("logo", file);
+      fd.append("syncEmailLogo", String(syncEmailLogo));
+      const res = await uploadOrganizationLogo(fd);
+      if (!res.success || !("logoUrl" in res)) {
+        toast.error(("error" in res && res.error) || "Could not upload system logo");
+        return;
+      }
+      setOrgLogoUrl(res.logoUrl);
+      notifyBrandingUpdated(res.logoUrl);
+      toast.success(
+        "System & PWA logo updated! Re-install or reopen the PWA on mobile to refresh the home-screen app icon."
+      );
+    } finally {
+      setUploadingSystemLogo(false);
+    }
+  };
+
+  const handleRemoveSystemLogo = async () => {
+    if (!user?.organizationId) return;
+    setUploadingSystemLogo(true);
+    try {
+      const res = await removeOrganizationLogo(user.organizationId);
+      if (!res.success) {
+        toast.error(("error" in res && res.error) || "Could not reset logo");
+        return;
+      }
+      setOrgLogoUrl("");
+      notifyBrandingUpdated("");
+      toast.success("System logo reset to default.");
+    } finally {
+      setUploadingSystemLogo(false);
     }
   };
 
@@ -336,6 +383,81 @@ export default function SettingsPage() {
 
           {activeTab === "organization" && isPrimaryAdmin && (
             <div className="space-y-8">
+            {/* System Logo & PWA App Icon Upload Card */}
+            <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/40 p-5 space-y-4">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h2 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                    <ImageIcon className="w-4 h-4 text-emerald-600" />
+                    System Logo &amp; PWA App Icon
+                  </h2>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Upload your designed cooperative logo once — it updates your Login screen,
+                    Sidebar, Member Portal header, browser Favicon, installed PWA Home Screen App
+                    Icon, and Email Templates automatically.
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-col sm:flex-row sm:items-center gap-5">
+                <div className="flex items-center gap-4">
+                  <div className="text-center space-y-1">
+                    <BrandLogo size="lg" logoUrlOverride={orgLogoUrl} />
+                    <span className="block text-[10px] font-semibold text-slate-500">PWA / Login</span>
+                  </div>
+                  <div className="text-center space-y-1">
+                    <BrandLogo size="md" logoUrlOverride={orgLogoUrl} className="mx-auto" />
+                    <span className="block text-[10px] font-semibold text-slate-500">Sidebar</span>
+                  </div>
+                </div>
+
+                <div className="flex-1 space-y-2.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <label className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold cursor-pointer">
+                      {uploadingSystemLogo ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Upload className="w-3.5 h-3.5" />
+                      )}
+                      {uploadingSystemLogo ? "Uploading Logo..." : "Upload System & PWA Logo"}
+                      <input
+                        type="file"
+                        accept="image/png,image/jpeg,image/webp"
+                        className="hidden"
+                        disabled={uploadingSystemLogo}
+                        onChange={(e) => handleUploadSystemLogo(e.target.files?.[0] || null)}
+                      />
+                    </label>
+                    {orgLogoUrl && (
+                      <button
+                        type="button"
+                        disabled={uploadingSystemLogo}
+                        onClick={handleRemoveSystemLogo}
+                        className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-rose-200 dark:border-rose-500/30 text-rose-600 text-xs font-semibold hover:bg-rose-50 dark:hover:bg-rose-500/10 cursor-pointer disabled:opacity-50"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        Reset Default
+                      </button>
+                    )}
+                  </div>
+
+                  <label className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={syncEmailLogo}
+                      onChange={(e) => setSyncEmailLogo(e.target.checked)}
+                      className="rounded border-slate-300 text-emerald-600"
+                    />
+                    Also apply this logo to outgoing Google SMTP Email Templates
+                  </label>
+                  <p className="text-[11px] text-slate-500">
+                    Recommended: Square <strong>512 × 512 px PNG</strong> (transparent or solid
+                    background, max 5 MB) for sharpest PWA icon &amp; header rendering.
+                  </p>
+                </div>
+              </div>
+            </div>
+
             <form onSubmit={handleSaveOrg} className="space-y-5">
               <h2 className="text-base font-bold text-slate-900 dark:text-white">
                 Organization Bank &amp; Financial Policy
