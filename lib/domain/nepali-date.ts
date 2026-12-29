@@ -44,6 +44,36 @@ export const NEPALI_MONTHS_NE = [
 
 export const NEPALI_WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
 
+export const AD_MONTHS = [
+  "January",
+  "February",
+  "March",
+  "April",
+  "May",
+  "June",
+  "July",
+  "August",
+  "September",
+  "October",
+  "November",
+  "December",
+] as const;
+
+export const AD_MONTHS_SHORT = [
+  "Jan",
+  "Feb",
+  "Mar",
+  "Apr",
+  "May",
+  "Jun",
+  "Jul",
+  "Aug",
+  "Sep",
+  "Oct",
+  "Nov",
+  "Dec",
+] as const;
+
 const MONTH_ALIASES: Record<string, NepaliMonthName> = {
   baisakh: "Baisakh",
   baishakh: "Baisakh",
@@ -286,11 +316,87 @@ export function getNepaliCalendarDays(d1: Date | string, d2: Date | string): num
   return Math.round((endUtc - startUtc) / MS_PER_DAY);
 }
 
-export function formatNepaliDate(date: Date | string | null | undefined): string {
+export function formatAdDate(
+  date: Date | string | null | undefined,
+  style: "short" | "iso" = "short"
+): string {
+  if (!date) return "—";
+  const parts = toNptDateParts(date);
+  if (!parts) return "—";
+  if (style === "iso") {
+    return `${parts.year}-${String(parts.month).padStart(2, "0")}-${String(parts.day).padStart(2, "0")}`;
+  }
+  return `${AD_MONTHS_SHORT[parts.month - 1]} ${parts.day}, ${parts.year}`;
+}
+
+export function formatBsOnlyDate(date: Date | string | null | undefined): string {
   if (!date) return "—";
   const bs = adToBs(date);
   if (!bs.year || !bs.monthName) return "—";
   return `${bs.monthName} ${bs.day}, ${bs.year}`;
+}
+
+/**
+ * Dual-calendar display (BS + AD) strictly evaluated in Nepal Time (UTC+05:45), e.g.:
+ *   "Poush 14, 2083 (Dec 29, 2026)"
+ * Pass `{ includeAd: false }` when only BS output is desired.
+ */
+export function formatNepaliDate(
+  date: Date | string | null | undefined,
+  options: { includeAd?: boolean } = {}
+): string {
+  if (!date) return "—";
+  const bs = adToBs(date);
+  if (!bs.year || !bs.monthName) return "—";
+  const bsStr = `${bs.monthName} ${bs.day}, ${bs.year}`;
+  if (options.includeAd === false) return bsStr;
+  const adStr = formatAdDate(date, "short");
+  return adStr !== "—" ? `${bsStr} (${adStr})` : bsStr;
+}
+
+/**
+ * Returns the exact Gregorian (AD) date range covered by a Bikram Sambat month.
+ * Example: getNepaliMonthAdSpan(2083, 9) -> "Dec 16, 2026 – Jan 14, 2027"
+ */
+export function getNepaliMonthAdSpan(year: number, month: number, compact = false): string {
+  const days = getBsDaysInMonth(year, month);
+  try {
+    const s = bsPartsToAd(year, month, 1);
+    const e = bsPartsToAd(year, month, days);
+    if (compact) {
+      if (s.year === e.year) {
+        return `${AD_MONTHS_SHORT[s.month - 1]} ${s.day}–${AD_MONTHS_SHORT[e.month - 1]} ${e.day}, ${e.year}`;
+      }
+      return `${AD_MONTHS_SHORT[s.month - 1]} ${s.day}, ${s.year}–${AD_MONTHS_SHORT[e.month - 1]} ${e.day}, ${e.year}`;
+    }
+    return `${AD_MONTHS_SHORT[s.month - 1]} ${s.day}, ${s.year} – ${AD_MONTHS_SHORT[e.month - 1]} ${e.day}, ${e.year}`;
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Converts a Gregorian calendar (year, month 1-12, day) to 00:00:00.000 NPT UTC Date.
+ */
+export function adPartsToNptDate(year: number, month: number, day: number): Date {
+  const utcMidnight = Date.UTC(year, month - 1, day, 0, 0, 0, 0);
+  return new Date(utcMidnight - NPT_OFFSET_MS);
+}
+
+/**
+ * Returns the BS month(s) spanned by a given Gregorian (AD) month.
+ */
+export function getAdMonthBsSpan(adYear: number, adMonth: number): string {
+  const lastDay = new Date(Date.UTC(adYear, adMonth, 0)).getUTCDate();
+  const s = adPartsToBs(adYear, adMonth, 1);
+  const e = adPartsToBs(adYear, adMonth, lastDay);
+  if (!s || !e) return "";
+  const sName = NEPALI_MONTHS[s.month - 1];
+  const eName = NEPALI_MONTHS[e.month - 1];
+  if (s.year === e.year) {
+    return s.month === e.month ? `${sName} ${s.year} BS` : `${sName} – ${eName} ${s.year} BS`;
+  }
+  return `${sName} ${s.year} – ${eName} ${e.year} BS`;
 }
 
 export function isMonthBeforeBaseline(
@@ -307,10 +413,23 @@ export function getUnpaidNepaliMonths(
   baselineMonth: string | undefined,
   baselineYear: number | undefined,
   paidOrPendingMonthStrings: string[],
-  currentMonthStr: string = getCurrentNepaliMonthStr()
+  currentMonthStr: string = getCurrentNepaliMonthStr(),
+  memberJoinedMonth?: string | null,
+  options?: { excludeBaselineMonth?: boolean }
 ): string[] {
   if (!baselineMonth || !baselineYear || !currentMonthStr) return [];
-  const startStr = `${baselineMonth} ${baselineYear}`;
+  const rawBaseline = `${baselineMonth} ${baselineYear}`;
+  let startStr = options?.excludeBaselineMonth ? getNextNepaliMonth(rawBaseline) : rawBaseline;
+  if (!startStr) return [];
+  if (memberJoinedMonth) {
+    const parsedJoined = parseNepaliMonth(memberJoinedMonth);
+    if (parsedJoined.valid && compareNepaliMonths(parsedJoined.normalized, startStr) > 0) {
+      startStr = parsedJoined.normalized;
+    }
+  }
+  if (compareNepaliMonths(startStr, currentMonthStr) > 0) {
+    return [];
+  }
   const allMonths = getNepaliMonthRange(startStr, currentMonthStr);
   const paidSet = new Set(
     paidOrPendingMonthStrings
@@ -318,6 +437,20 @@ export function getUnpaidNepaliMonths(
       .filter(Boolean)
   );
   return allMonths.filter((m) => !paidSet.has(m.toLowerCase()));
+}
+
+/**
+ * Returns true if the given Nepali BS date falls within the final `windowDays`
+ * of that BS month (e.g. for a 30-day month with windowDays=5 -> days 26, 27, 28, 29, 30).
+ */
+export function isInLastDaysOfBsMonth(
+  bs: { year: number; month: number; day: number },
+  windowDays: number = 5
+): { inWindow: boolean; daysLeftInMonth: number; totalDaysInMonth: number } {
+  const totalDaysInMonth = getDaysInMonth(bs.year, bs.month) || 30;
+  const daysLeftInMonth = Math.max(0, totalDaysInMonth - bs.day);
+  const inWindow = bs.day > totalDaysInMonth - windowDays;
+  return { inWindow, daysLeftInMonth, totalDaysInMonth };
 }
 
 export function calculateAgeYears(dob: Date | string, asOf: Date = new Date()): number {

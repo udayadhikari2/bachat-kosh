@@ -4,16 +4,65 @@ import bcrypt from "bcryptjs";
 import connectDB from "@/lib/db";
 import User from "@/lib/models/User";
 import Organization from "@/lib/models/Organization";
+import WebAuthnChallenge from "@/lib/models/WebAuthnChallenge";
+import { sha256Hex } from "@/lib/email/crypto";
+import { getOrgMailContext } from "@/lib/email/transporter";
 
 const SESSION_REFRESH_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
+export const SESSION_MAX_AGE_SECONDS = 24 * 60 * 60; // Strict 24-hour session timeout
+const SESSION_MAX_AGE_MS = SESSION_MAX_AGE_SECONDS * 1000;
+
+async function buildSessionUserPayload(user: {
+  _id: { toString(): string };
+  email: string;
+  name: string;
+  nickname?: string;
+  role: string;
+  organizationId?: { toString(): string };
+  accountNumber?: string;
+  isMinor?: boolean;
+  isLoanApprover?: boolean;
+  isSecondaryAdmin?: boolean;
+  profileImage?: string;
+}) {
+  let organizationName: string | undefined;
+  if (user.organizationId) {
+    const org = (await Organization.findById(user.organizationId)
+      .select("name isActive")
+      .lean()) as { name?: string; isActive?: boolean } | null;
+    if (org && org.isActive === false && user.role !== "DEVELOPER") {
+      return null;
+    }
+    organizationName = org?.name;
+  }
+
+  return {
+    id: user._id.toString(),
+    email: user.email,
+    name: user.name,
+    nickname: user.nickname || undefined,
+    role: user.role,
+    organizationId: user.organizationId?.toString(),
+    organizationName,
+    accountNumber: user.accountNumber,
+    isMinor: !!user.isMinor,
+    isLoanApprover: !!user.isLoanApprover,
+    isSecondaryAdmin: !!user.isSecondaryAdmin,
+    profileImage: user.profileImage || undefined,
+  };
+}
 
 export const authOptions: NextAuthOptions = {
   session: {
     strategy: "jwt",
-    maxAge: 7 * 24 * 60 * 60, // 7 days
+    maxAge: SESSION_MAX_AGE_SECONDS, // 24 hours
+  },
+  jwt: {
+    maxAge: SESSION_MAX_AGE_SECONDS, // 24 hours
   },
   providers: [
     CredentialsProvider({
+      id: "credentials",
       name: "Credentials",
       credentials: {
         email: { label: "Email", type: "email" },
@@ -27,9 +76,18 @@ export const authOptions: NextAuthOptions = {
 
           await connectDB();
           const email = credentials.email.toLowerCase().trim();
-          const user = await User.findOne({ email }).select("+password");
+          // Primary username lookup strictly targets Major/Adult accounts (minors switch via Parent!)
+          const user = await User.findOne({ email, isMinor: { $ne: true } }).select("+password");
 
-          if (!user || !user.isActive || !user.password) {
+          if (!user) {
+            const minorOnly = await User.exists({ email, isMinor: true });
+            if (minorOnly) {
+              throw new Error("MINOR_DIRECT_LOGIN_BLOCKED");
+            }
+            return null;
+          }
+
+          if (!user.isActive || !user.password) {
             return null;
           }
 
@@ -38,33 +96,54 @@ export const authOptions: NextAuthOptions = {
             return null;
           }
 
-          let organizationName: string | undefined;
-          if (user.organizationId) {
-            const org = (await Organization.findById(user.organizationId)
-              .select("name isActive")
-              .lean()) as { name?: string; isActive?: boolean } | null;
-            if (org && org.isActive === false && user.role !== "DEVELOPER") {
-              return null;
+          // First-Login Email Verification Gate for members when org Google SMTP is active
+          if (user.role === "USER" && !user.emailVerified && user.organizationId) {
+            const mailCtx = await getOrgMailContext(user.organizationId.toString());
+            if (mailCtx) {
+              throw new Error("EMAIL_ACTIVATION_REQUIRED");
             }
-            organizationName = org?.name;
           }
 
-          return {
-            id: user._id.toString(),
-            email: user.email,
-            name: user.name,
-            nickname: user.nickname || undefined,
-            role: user.role,
-            organizationId: user.organizationId?.toString(),
-            organizationName,
-            accountNumber: user.accountNumber,
-            isMinor: !!user.isMinor,
-            isLoanApprover: !!user.isLoanApprover,
-            isSecondaryAdmin: !!user.isSecondaryAdmin,
-            profileImage: user.profileImage || undefined,
-          };
+          return buildSessionUserPayload(user);
         } catch (error) {
+          if (
+            error instanceof Error &&
+            (error.message === "MINOR_DIRECT_LOGIN_BLOCKED" ||
+              error.message === "EMAIL_ACTIVATION_REQUIRED")
+          ) {
+            throw error;
+          }
           console.error("[AUTH] Authorization error:", error instanceof Error ? error.message : error);
+          return null;
+        }
+      },
+    }),
+    CredentialsProvider({
+      id: "passkey",
+      name: "Passkey",
+      credentials: {
+        token: { label: "Passkey Token", type: "text" },
+      },
+      async authorize(credentials) {
+        try {
+          const rawToken = String(credentials?.token || "").trim();
+          if (!rawToken) return null;
+
+          await connectDB();
+          const tokenHash = sha256Hex(rawToken);
+          const challenge = await WebAuthnChallenge.findOneAndDelete({
+            key: `login:${tokenHash}`,
+            type: "LOGIN_TOKEN",
+            expiresAt: { $gt: new Date() },
+          });
+          if (!challenge || !challenge.userId) return null;
+
+          const user = await User.findById(challenge.userId).lean();
+          if (!user || !user.isActive || user.isMinor) return null;
+
+          return buildSessionUserPayload(user);
+        } catch (error) {
+          console.error("[AUTH_PASSKEY] Error:", error instanceof Error ? error.message : error);
           return null;
         }
       },
@@ -87,7 +166,16 @@ export const authOptions: NextAuthOptions = {
         token.isSecondaryAdmin = Boolean(u.isSecondaryAdmin);
         token.profileImage = u.profileImage as string | undefined;
         token.isActive = true;
+        token.issuedAt = Date.now();
         token.lastChecked = Date.now();
+        return token;
+      }
+
+      // Enforce hard 24-hour absolute session expiry
+      const issuedAt = (token.issuedAt as number) || 0;
+      if (issuedAt > 0 && Date.now() - issuedAt >= SESSION_MAX_AGE_MS) {
+        token.isActive = false;
+        token.expired = true;
         return token;
       }
 
@@ -116,7 +204,7 @@ export const authOptions: NextAuthOptions = {
             profileImage?: string;
           } | null;
 
-          if (!fresh || !fresh.isActive) {
+          if (!fresh || !fresh.isActive || fresh.isMinor) {
             token.isActive = false;
             return token;
           }
@@ -141,8 +229,8 @@ export const authOptions: NextAuthOptions = {
       return token;
     },
     async session({ session, token }) {
-      if (token.isActive === false) {
-        return { ...session, user: undefined } as unknown as typeof session;
+      if (token.isActive === false || token.expired === true) {
+        return { ...session, user: undefined, expired: true } as unknown as typeof session;
       }
       if (session.user) {
         const sUser = session.user as Record<string, unknown>;
@@ -158,6 +246,7 @@ export const authOptions: NextAuthOptions = {
         sUser.isLoanApprover = Boolean(token.isLoanApprover);
         sUser.isSecondaryAdmin = Boolean(token.isSecondaryAdmin);
         sUser.profileImage = token.profileImage;
+        sUser.sessionExpiresAt = ((token.issuedAt as number) || Date.now()) + SESSION_MAX_AGE_MS;
       }
       return session;
     },

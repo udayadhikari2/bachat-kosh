@@ -9,7 +9,7 @@ const ALLOWED_MIME_TYPES = new Set([
 
 const MAX_FILE_SIZE_BYTES = 5 * 1024 * 1024; // 5 MB
 
-export type UploadCategory = "profiles" | "documents" | "proofs" | "qr";
+export type UploadCategory = "profiles" | "documents" | "proofs" | "qr" | "logos";
 
 export function isCloudinaryConfigured(): boolean {
   return Boolean(
@@ -28,17 +28,32 @@ function configureCloudinary() {
   });
 }
 
-export function validateImageFile(file: File): { valid: true } | { valid: false; error: string } {
+const EXT_TO_MIME: Record<string, string> = {
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  png: "image/png",
+  webp: "image/webp",
+};
+
+function resolveMimeType(file: File): string {
+  const raw = (file.type || "").toLowerCase().trim();
+  if (ALLOWED_MIME_TYPES.has(raw)) return raw;
+  const ext = (file.name || "").split(".").pop()?.toLowerCase() || "";
+  return EXT_TO_MIME[ext] || raw;
+}
+
+export function validateImageFile(file: File): { valid: true; mimeType: string } | { valid: false; error: string } {
   if (!file || !(file instanceof File) || file.size === 0) {
     return { valid: false, error: "Empty or invalid file." };
   }
-  if (!ALLOWED_MIME_TYPES.has(file.type.toLowerCase())) {
+  const mimeType = resolveMimeType(file);
+  if (!ALLOWED_MIME_TYPES.has(mimeType)) {
     return { valid: false, error: "Only JPG, PNG, and WebP images are allowed." };
   }
   if (file.size > MAX_FILE_SIZE_BYTES) {
     return { valid: false, error: "Image must be 5 MB or smaller." };
   }
-  return { valid: true };
+  return { valid: true, mimeType };
 }
 
 export async function uploadBufferToCloudinary(
@@ -47,8 +62,8 @@ export async function uploadBufferToCloudinary(
 ): Promise<string> {
   if (!isCloudinaryConfigured()) {
     // Safe fallback if Cloudinary env vars are not set yet (keeps Vercel serverless safe; never writes to public/uploads)
-    if (buffer.byteLength > 2 * 1024 * 1024) {
-      throw new Error("Cloudinary is not configured and fallback image exceeds 2 MB limit.");
+    if (buffer.byteLength > 3 * 1024 * 1024) {
+      throw new Error("Screenshot is too large (over 3 MB). Please choose a smaller image.");
     }
     const mime = options.mimeType && ALLOWED_MIME_TYPES.has(options.mimeType) ? options.mimeType : "image/jpeg";
     return `data:${mime};base64,${buffer.toString("base64")}`;
@@ -102,7 +117,7 @@ export async function uploadValidatedImage(
 
   return uploadBufferToCloudinary(buffer, {
     folder,
-    mimeType: file.type.toLowerCase(),
+    mimeType: check.mimeType,
   });
 }
 

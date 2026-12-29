@@ -14,7 +14,7 @@ export async function GET(req: NextRequest) {
     const res = await getAggregations({
       organizationId,
       page: Number(searchParams.get("page") || 1),
-      limit: Number(searchParams.get("limit") || 15),
+      limit: Number(searchParams.get("limit") || 30),
       search: searchParams.get("search") || undefined,
       month: searchParams.get("month") || "all",
     });

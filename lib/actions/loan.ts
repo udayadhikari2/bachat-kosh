@@ -22,6 +22,7 @@ import {
 import {
   adToBs,
   escapeRegex,
+  getNepaliCalendarDays,
   getNepaliMonthEndAd,
   parseNepaliMonth,
 } from "@/lib/domain/nepali-date";
@@ -35,6 +36,18 @@ import {
 } from "@/lib/domain/loan-math";
 import { getBankLedgerFast, reconcileFromMonth } from "@/lib/services/ledger-service";
 import { uploadDataUriToCloudinary } from "@/lib/services/storage";
+import {
+  sendBatchOrgEmails,
+  sendEmailToMember,
+  sendEmailToOrgAdmins,
+} from "@/lib/email/email-service";
+import {
+  buildLoanDisbursedEmail,
+  buildLoanPaymentEmail,
+  formatMoney,
+  getPortalBaseUrl,
+  renderDynamicEmail,
+} from "@/lib/email/templates";
 
 const USER_SHORT_FIELDS = "name email accountNumber profileImage advanceBalance phoneNumber";
 
@@ -269,7 +282,7 @@ export async function createLoanRequest(data: {
     }
 
     const org = await Organization.findById(organizationId)
-      .select("config rateHistory")
+      .select("config rateHistory notificationSettings")
       .lean();
     if (!org) return { success: false, error: "Organization not found." };
 
@@ -318,6 +331,35 @@ export async function createLoanRequest(data: {
     });
 
     if (isDirectAdminActivation && activatedDate) {
+      await Notification.create({
+        organizationId: member.organizationId,
+        senderId: new mongoose.Types.ObjectId(actor.id),
+        recipientId: member._id,
+        relatedId: loan._id,
+        category: "LOAN",
+        actionUrl: "/dashboard?tab=loans",
+        title: "Loan Disbursed & Active",
+        message: `Your loan of Rs. ${principal.toLocaleString()} is now active at ${interestRate}% interest.`,
+        type: "SUCCESS",
+        isRead: false,
+      });
+
+      if (org.notificationSettings?.broadcastLoanDisbursedToAll === true) {
+        await Notification.create({
+          organizationId: member.organizationId,
+          senderId: new mongoose.Types.ObjectId(actor.id),
+          targetRole: "USER",
+          relatedId: loan._id,
+          category: "LOAN",
+          actionUrl: "/dashboard?tab=reports",
+          title: "New Cooperative Loan Disbursed",
+          message: `A cooperative loan of Rs. ${principal.toLocaleString()} has been disbursed to ${member.name} (#${member.accountNumber}).`,
+          type: "INFO",
+          isRead: false,
+          readBy: [member._id],
+        });
+      }
+
       const bs = adToBs(activatedDate);
       if (bs.monthName && bs.year) {
         await reconcileFromMonth(organizationId, `${bs.monthName} ${bs.year}`).catch(console.error);
@@ -328,6 +370,8 @@ export async function createLoanRequest(data: {
         senderId: new mongoose.Types.ObjectId(actor.id),
         targetRole: "ADMIN",
         relatedId: loan._id,
+        category: "LOAN",
+        actionUrl: "/dashboard?view=loans",
         title: "New Loan Application",
         message: `${member.name} requested a loan of Rs. ${principal.toLocaleString()}.`,
         type: "INFO",
@@ -412,7 +456,9 @@ export async function verifyLoan(
       return { success: false, error: `Loan in ${existing.status} status cannot be activated.` };
     }
 
-    const org = await Organization.findById(organizationId).select("config.renewalPeriod").lean();
+    const org = await Organization.findById(organizationId)
+      .select("config.renewalPeriod notificationSettings")
+      .lean();
     const renewalPeriod = org?.config?.renewalPeriod || DEFAULT_LOAN_PERIOD_DAYS;
     const now = new Date();
     const dueDate = new Date(now.getTime() + renewalPeriod * 24 * 60 * 60 * 1000);
@@ -439,16 +485,96 @@ export async function verifyLoan(
       senderId: new mongoose.Types.ObjectId(admin.id),
       recipientId: updated.userId,
       relatedId: updated._id,
+      category: "LOAN",
+      actionUrl: "/dashboard?tab=loans",
       title: "Loan Disbursed & Active",
       message: `Your loan of Rs. ${updated.principalAmount.toLocaleString()} is now active.`,
       type: "SUCCESS",
       isRead: false,
     });
 
+    if (org?.notificationSettings?.broadcastLoanDisbursedToAll === true) {
+      const borrower = await User.findById(updated.userId)
+        .select("name accountNumber")
+        .lean();
+      await Notification.create({
+        organizationId: updated.organizationId,
+        senderId: new mongoose.Types.ObjectId(admin.id),
+        targetRole: "USER",
+        relatedId: updated._id,
+        category: "LOAN",
+        actionUrl: "/dashboard?tab=reports",
+        title: "New Cooperative Loan Disbursed",
+        message: `A cooperative loan of Rs. ${updated.principalAmount.toLocaleString()} has been disbursed to ${borrower?.name || "a member"}${borrower?.accountNumber ? ` (#${borrower.accountNumber})` : ""}.`,
+        type: "INFO",
+        isRead: false,
+        readBy: [updated.userId],
+      });
+    }
+
     const bs = adToBs(now);
     if (bs.monthName && bs.year) {
       await reconcileFromMonth(organizationId, `${bs.monthName} ${bs.year}`).catch(console.error);
     }
+
+    // Non-blocking Loan Disbursed email to borrower (+ optional org broadcast)
+    User.findById(updated.userId)
+      .select("name accountNumber")
+      .lean()
+      .then((borrower) => {
+        if (!borrower) return;
+        const scAmt = Number(updated.serviceChargeAmount || 0);
+        sendEmailToMember({
+          organizationId,
+          userId: updated.userId.toString(),
+          category: "LOAN",
+          settingGate: "loanNotifications",
+          allowFamilyCc: true,
+          build: ({ ctx }) =>
+            buildLoanDisbursedEmail({
+              orgName: ctx.orgName,
+              templateConfig: ctx.templateConfig,
+              borrowerName: borrower.name,
+              accountNumber: borrower.accountNumber || "",
+              principalAmount: Number(updated.principalAmount || 0),
+              interestRate: Number(updated.interestRate || 12),
+              serviceChargeRate: Number(updated.serviceCharge || 0.5),
+              serviceChargeAmount: scAmt,
+              netCashDisbursed: Math.max(0, Number(updated.principalAmount || 0) - scAmt),
+              disbursedDate: now,
+              dueDate,
+              renewalPeriodDays: renewalPeriod,
+            }),
+        }).catch(() => {});
+
+        if (org?.notificationSettings?.broadcastLoanDisbursedToAll === true) {
+          sendBatchOrgEmails({
+            organizationId,
+            targetRole: "USER",
+            category: "LOAN",
+            settingGate: "loanNotifications",
+            dedupeKeyPrefix: `loan-disb-bc:${updated._id.toString()}`,
+            buildForUser: ({ ctx, user }) => {
+              const rendered = renderDynamicEmail({
+                orgName: ctx.orgName,
+                templateConfig: ctx.templateConfig,
+                recipientName: user.name,
+                badgeText: "Cooperative Loan Update",
+                badgeTone: "indigo",
+                headline: "New Cooperative Loan Disbursed",
+                introText: `A cooperative loan of ${formatMoney(updated.principalAmount)} has been disbursed to ${borrower.name}${borrower.accountNumber ? ` (#${borrower.accountNumber})` : ""}.`,
+                ctaLabel: "Open Member Portal",
+                ctaUrl: `${getPortalBaseUrl()}/dashboard`,
+              });
+              return {
+                subject: `Cooperative Loan Disbursed — ${ctx.orgName}`,
+                ...rendered,
+              };
+            },
+          }).catch(() => {});
+        }
+      })
+      .catch(() => {});
 
     revalidatePath("/dashboard/loans");
     return { success: true, data: JSON.parse(JSON.stringify(updated)) };
@@ -513,6 +639,7 @@ export async function settleLoan(params: {
   waiverReason?: string;
   paymentDate?: Date | string;
   proof?: string;
+  remarks?: string;
 }) {
   try {
     await connectDB();
@@ -543,7 +670,7 @@ export async function settleLoan(params: {
     }
 
     const org = await Organization.findById(organizationId)
-      .select("config rateHistory")
+      .select("config rateHistory notificationSettings")
       .lean();
     const renewalPeriod = org?.config?.renewalPeriod || DEFAULT_LOAN_PERIOD_DAYS;
     const rateHistory = org?.rateHistory || [];
@@ -560,7 +687,12 @@ export async function settleLoan(params: {
         rateHistory,
       });
 
-      // Remove unverified member submissions being superseded by this admin settlement
+      // Preserve member's uploaded proof screenshot before removing superseded unverified submissions!
+      const unverifiedSubmissions = loan.payments.filter((p) => p.verified !== true);
+      const inheritedProof =
+        params.proof ||
+        unverifiedSubmissions.find((p) => typeof p.proof === "string" && p.proof.length > 0)?.proof;
+
       loan.payments = loan.payments.filter((p) => p.verified === true);
 
       const applied: SettlementAllocations = {
@@ -585,20 +717,41 @@ export async function settleLoan(params: {
         applied[a.type] = (applied[a.type] || 0) + a.amount;
       }
 
-      // Renewal validation: exclude ADVANCE/ORGANIZATION from extras check!
-      const newRenewalFee = params.shouldRenew ? Math.max(0, Math.ceil(Number(params.renewalFee) || 0)) : 0;
+      // STRICT RENEWAL FEE ENFORCEMENT:
+      // Paying interest alone NEVER extends the loan duration / dueDate.
+      // Duration extends ONLY when `shouldRenew` is true AND all accrued interest,
+      // penalties, service charges, AND the full renewal fee are paid!
+      const effectiveRatesAtPay = resolveEffectiveRates(paymentDate, rateHistory, {
+        renewalChargeRate: org?.config?.renewalChargeRate ?? 0.5,
+      });
+      const expectedMinRenewalFee =
+        params.shouldRenew && effectiveRatesAtPay.renewalChargeRate > 0
+          ? Math.ceil((stats.principalOutstanding * effectiveRatesAtPay.renewalChargeRate) / 100)
+          : 0;
+      const newRenewalFee = params.shouldRenew
+        ? Math.max(Math.ceil(Number(params.renewalFee) || 0), expectedMinRenewalFee)
+        : 0;
+
       if (params.shouldRenew) {
-        const requiredExtras =
-          stats.unpaidSC +
-          stats.unpaidBaseInterest +
-          stats.unpaidPenaltyInterest +
-          stats.unpaidRenewal +
-          newRenewalFee;
-        const paidExtras =
-          applied.SERVICE_CHARGE + applied.INTEREST + applied.PENALTY + applied.RENEWAL;
-        if (paidExtras < requiredExtras) {
+        if (applied.SERVICE_CHARGE < stats.unpaidSC) {
           throw new Error(
-            `Renewal requires clearing all accrued interest, penalties, and fees (Rs. ${requiredExtras}).`
+            `Renewal requires clearing unpaid Service Charge (Rs. ${stats.unpaidSC}).`
+          );
+        }
+        if (applied.PENALTY < stats.unpaidPenaltyInterest) {
+          throw new Error(
+            `Renewal requires clearing unpaid Penalty Interest (Rs. ${stats.unpaidPenaltyInterest}).`
+          );
+        }
+        if (applied.INTEREST < stats.unpaidBaseInterest) {
+          throw new Error(
+            `Renewal requires clearing all accrued Base Interest (Rs. ${stats.unpaidBaseInterest}).`
+          );
+        }
+        const totalRenewalRequired = stats.unpaidRenewal + newRenewalFee;
+        if (applied.RENEWAL < totalRenewalRequired) {
+          throw new Error(
+            `Renewal fee (Rs. ${totalRenewalRequired}) must be paid in full before extending the loan duration. Without the renewal fee, the loan duration stays unchanged.`
           );
         }
       }
@@ -628,13 +781,24 @@ export async function settleLoan(params: {
         );
       }
 
-      // Push all verified settlement payments with identical batch timestamp
+      // Push all verified settlement payments with identical batch timestamp & preserved proof
+      const paymentNote =
+        params.remarks?.trim() ||
+        (params.isFullSettlement
+          ? "Full loan settlement"
+          : params.shouldRenew
+            ? `Renewed (+${renewalPeriod}d) with renewal fee paid`
+            : applied.INTEREST > 0 && applied.PRINCIPAL === 0
+              ? "Interest settled (Duration unchanged — renewal fee not paid)"
+              : "Loan settlement verified");
+
       for (const a of validAllocations) {
         loan.payments.push({
           date: paymentDate,
           amount: a.amount,
           type: a.type,
-          proof: params.proof,
+          proof: inheritedProof,
+          remarks: paymentNote.slice(0, 300),
           verified: true,
         });
       }
@@ -669,7 +833,8 @@ export async function settleLoan(params: {
         );
       }
 
-      // Apply renewal if requested
+      // Apply renewal ONLY when requested AND full renewal fee was paid above!
+      // Otherwise dueDate & loan duration remain strictly unchanged.
       if (params.shouldRenew) {
         const prevDueDate = loan.dueDate ? new Date(loan.dueDate) : paymentDate;
         const baseForNewDue =
@@ -680,7 +845,10 @@ export async function settleLoan(params: {
         loan.renewalAmount = (loan.renewalAmount || 0) + newRenewalFee;
         loan.renewalCount = (loan.renewalCount || 0) + 1;
         loan.dueDate = newDueDate;
-        loan.status = "ACTIVE";
+        loan.status =
+          loan.balanceAmount > 0 && getNepaliCalendarDays(newDueDate, new Date()) > 0
+            ? "OVERDUE"
+            : "ACTIVE";
         loan.renewalHistory.push({
           date: paymentDate,
           renewalAmount: newRenewalFee,
@@ -689,6 +857,14 @@ export async function settleLoan(params: {
           newDueDate,
           adminId: new mongoose.Types.ObjectId(admin.id),
         });
+      } else {
+        // Duration unchanged: keep existing dueDate and accurately sync ACTIVE vs OVERDUE status
+        loan.status =
+          loan.dueDate &&
+          loan.balanceAmount > 0 &&
+          getNepaliCalendarDays(loan.dueDate, new Date()) > 0
+            ? "OVERDUE"
+            : "ACTIVE";
       }
 
       // Strict completion check (with optional Primary-Admin waiver) & backdated completedAt = paymentDate!
@@ -760,7 +936,18 @@ export async function settleLoan(params: {
         { session }
       );
 
-      return loan;
+      return {
+        loan,
+        emailMeta: {
+          principalPaid: applied.PRINCIPAL,
+          interestPaid: applied.INTEREST,
+          penaltyPaid: applied.PENALTY,
+          renewalFeePaid: applied.RENEWAL,
+          totalPaid: validAllocations.reduce((s, a) => s + a.amount, 0),
+          wasDurationRenewed: Boolean(params.shouldRenew),
+          isFullySettled: loan.status === "COMPLETED",
+        },
+      };
     });
 
     const bs = adToBs(paymentDate);
@@ -768,8 +955,41 @@ export async function settleLoan(params: {
       await reconcileFromMonth(organizationId, `${bs.monthName} ${bs.year}`).catch(console.error);
     }
 
+    // Non-blocking Loan Payment / Renewal / Full Settlement receipt email
+    User.findById(result.loan.userId)
+      .select("name accountNumber")
+      .lean()
+      .then((borrower) => {
+        if (!borrower) return;
+        sendEmailToMember({
+          organizationId,
+          userId: result.loan.userId.toString(),
+          category: "LOAN",
+          settingGate: "loanNotifications",
+          allowFamilyCc: true,
+          build: ({ ctx }) =>
+            buildLoanPaymentEmail({
+              orgName: ctx.orgName,
+              templateConfig: ctx.templateConfig,
+              borrowerName: borrower.name,
+              accountNumber: borrower.accountNumber || "",
+              totalPaid: result.emailMeta.totalPaid,
+              principalPaid: result.emailMeta.principalPaid,
+              interestPaid: result.emailMeta.interestPaid,
+              penaltyPaid: result.emailMeta.penaltyPaid,
+              renewalFeePaid: result.emailMeta.renewalFeePaid,
+              remainingPrincipal: Number(result.loan.balanceAmount || 0),
+              isFullySettled: result.emailMeta.isFullySettled,
+              wasDurationRenewed: result.emailMeta.wasDurationRenewed,
+              dueDate: result.loan.dueDate,
+              paymentDate,
+            }),
+        }).catch(() => {});
+      })
+      .catch(() => {});
+
     revalidatePath("/dashboard/loans");
-    return { success: true, data: JSON.parse(JSON.stringify(result)) };
+    return { success: true, data: JSON.parse(JSON.stringify(result.loan)) };
   } catch (error) {
     return actionErrorResponse(error);
   }
@@ -846,7 +1066,10 @@ export async function undoLastSettlement(params: { loanId: string; adminId?: str
 
       loan.payments = remaining;
       loan.balanceAmount = Math.max(0, loan.principalAmount - (loan.principalPaid || 0));
-      loan.status = "ACTIVE";
+      loan.status =
+        loan.dueDate && loan.balanceAmount > 0 && Date.now() > new Date(loan.dueDate).getTime()
+          ? "OVERDUE"
+          : "ACTIVE";
       loan.completedAt = undefined;
       loan.settledSnapshot = undefined;
       loan.waivedAmount = 0;
@@ -1257,6 +1480,8 @@ export async function submitLoanRepaymentRequest(params: {
   amount: number;
   proof?: string;
   type?: LoanPaymentType;
+  intendedAction?: "INTEREST_ONLY" | "RENEWAL" | "PARTIAL" | "FULL_SETTLEMENT";
+  remarks?: string;
 }) {
   try {
     await connectDB();
@@ -1285,11 +1510,36 @@ export async function submitLoanRepaymentRequest(params: {
       });
     }
 
+    const intent = params.intendedAction || "PARTIAL";
+    const resolvedType: LoanPaymentType =
+      params.type ||
+      (intent === "RENEWAL"
+        ? "RENEWAL"
+        : intent === "INTEREST_ONLY"
+          ? "INTEREST"
+          : "PRINCIPAL");
+
+    const intentLabel =
+      intent === "INTEREST_ONLY"
+        ? "Interest Only (Keep Duration)"
+        : intent === "RENEWAL"
+          ? "Interest + Renewal Fee"
+          : intent === "FULL_SETTLEMENT"
+            ? "Full Settlement"
+            : "Loan Repayment";
+
+    const cleanRemarks = [intentLabel, params.remarks ? String(params.remarks).trim() : ""]
+      .filter(Boolean)
+      .join(" — ")
+      .slice(0, 300);
+
     loan.payments.push({
       date: new Date(),
       amount,
-      type: params.type || "PRINCIPAL",
+      type: resolvedType,
       proof: proofUrl,
+      remarks: cleanRemarks,
+      intendedAction: intent,
       verified: false,
     });
     await loan.save();
@@ -1299,12 +1549,143 @@ export async function submitLoanRepaymentRequest(params: {
       senderId: new mongoose.Types.ObjectId(actor.id),
       targetRole: "ADMIN",
       relatedId: loan._id,
-      title: "Loan Repayment Proof Submitted",
-      message: `${actor.name} submitted a loan repayment of Rs. ${amount.toLocaleString()} awaiting verification.`,
+      title: "Loan Repayment Receipt Submitted",
+      message: `${actor.name} submitted Rs. ${amount.toLocaleString()} (${intentLabel}) with receipt awaiting admin verification.`,
       type: "INFO",
       isRead: false,
     });
 
+    // Non-blocking alert email to Org Admins
+    sendEmailToOrgAdmins({
+      organizationId: loan.organizationId.toString(),
+      category: "LOAN",
+      settingGate: "adminPendingAlerts",
+      build: ({ ctx, adminName }) => {
+        const rendered = renderDynamicEmail({
+          orgName: ctx.orgName,
+          templateConfig: ctx.templateConfig,
+          recipientName: adminName,
+          badgeText: "Loan Repayment Pending",
+          badgeTone: "amber",
+          headline: `Loan Repayment Receipt Submitted — ${actor.name}`,
+          introText: `${actor.name} submitted a loan payment receipt (${intentLabel}) awaiting admin verification.`,
+          rows: [
+            { label: "Borrower", value: actor.name },
+            { label: "Submitted Amount", value: formatMoney(amount), highlight: true },
+            { label: "Payment Purpose", value: intentLabel },
+          ],
+          ctaLabel: "Verify in Loans Desk",
+          ctaUrl: `${getPortalBaseUrl()}/dashboard/loans`,
+        });
+        return {
+          subject: `Pending Loan Payment: ${actor.name} (${formatMoney(amount)})`,
+          ...rendered,
+        };
+      },
+    }).catch(() => {});
+
+    revalidatePath("/dashboard/loans");
+    revalidatePath("/dashboard");
+    return { success: true };
+  } catch (error) {
+    return actionErrorResponse(error);
+  }
+}
+
+/**
+ * Admin / Secondary Admin rejects an unverified member loan repayment proof
+ * without affecting verified loan balances or BankLedger.
+ */
+export async function rejectPendingLoanRepayment(params: {
+  loanId: string;
+  paymentId?: string;
+  reason?: string;
+}) {
+  try {
+    await connectDB();
+    const loan = await Loan.findById(params.loanId);
+    if (!loan) return { success: false, error: "Loan not found." };
+
+    const { user: admin, organizationId } = await requireOrgAdmin(
+      loan.organizationId.toString(),
+      { allowSecondary: true, allowDeveloper: false }
+    );
+
+    const beforeCount = loan.payments.length;
+    const removed: Array<{ amount: number; date: Date }> = [];
+
+    loan.payments = loan.payments.filter((p) => {
+      if (p.verified === true) return true;
+      if (params.paymentId && p._id?.toString() !== params.paymentId) return true;
+      removed.push({ amount: p.amount, date: p.date });
+      return false;
+    });
+
+    if (loan.payments.length === beforeCount) {
+      return { success: false, error: "No pending repayment submission found to reject." };
+    }
+
+    await loan.save();
+
+    const cleanReason =
+      String(params.reason || "").trim() || "Receipt could not be verified. Please re-upload.";
+
+    await Promise.all([
+      AdminAudit.create({
+        adminId: admin.id,
+        organizationId,
+        action: "REJECT_LOAN_REPAYMENT_PROOF",
+        previousValues: { loanId: loan._id, removed },
+        newValues: { reason: cleanReason },
+        status: "SUCCESS",
+      }),
+      Notification.create({
+        organizationId: loan.organizationId,
+        senderId: new mongoose.Types.ObjectId(admin.id),
+        recipientId: loan.userId,
+        relatedId: loan._id,
+        title: "Loan Repayment Receipt Rejected",
+        message: `Your submitted loan repayment receipt was rejected. Reason: ${cleanReason}`,
+        type: "WARNING",
+        isRead: false,
+      }),
+    ]);
+
+    revalidatePath("/dashboard/loans");
+    revalidatePath("/dashboard");
+    return { success: true };
+  } catch (error) {
+    return actionErrorResponse(error);
+  }
+}
+
+/**
+ * Member / Guardian cancels their own unverified pending loan repayment submission.
+ */
+export async function cancelPendingLoanRepayment(params: {
+  loanId: string;
+  paymentId: string;
+}) {
+  try {
+    await connectDB();
+    const loan = await Loan.findById(params.loanId);
+    if (!loan) return { success: false, error: "Loan not found." };
+
+    await requireMemberAccess(loan.userId.toString(), {
+      allowFamilySwitch: true,
+      verifyActive: true,
+    });
+
+    const beforeCount = loan.payments.length;
+    loan.payments = loan.payments.filter(
+      (p) => !(p.verified !== true && p._id?.toString() === params.paymentId)
+    );
+
+    if (loan.payments.length === beforeCount) {
+      return { success: false, error: "Pending repayment submission not found or already verified." };
+    }
+
+    await loan.save();
     revalidatePath("/dashboard/loans");
     revalidatePath("/dashboard");
     return { success: true };

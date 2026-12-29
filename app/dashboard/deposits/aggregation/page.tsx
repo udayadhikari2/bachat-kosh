@@ -20,6 +20,7 @@ import { MemberSearchPicker } from "@/components/ui/MemberSearchPicker";
 import { AppModal } from "@/components/ui/Modal";
 import { ConfirmPasswordModal } from "@/components/ui/ConfirmPasswordModal";
 import { EmptyState, TableSkeleton, formatRs } from "@/components/ui/Primitives";
+import { PaginationBar } from "@/components/ui/PaginationBar";
 import { formatNepaliDate, getCurrentNepaliDate } from "@/lib/domain/nepali-date";
 import {
   useAggregationsQuery,
@@ -45,13 +46,14 @@ export default function AggregationsPage() {
   const [year, setYear] = useState(todayBs.year || 2083);
   const [search, setSearch] = useState("");
   const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(30);
 
   const monthStr = month === "all" ? "all" : `${month} ${year}`;
   const { data, isLoading } = useAggregationsQuery({
     month: monthStr,
     search: search.trim() || undefined,
     page,
-    limit: 15,
+    limit: pageSize,
   });
   const { data: overviewData } = useOverviewQuery("all");
   const { data: members = [] } = useUsersQuery(orgId, Boolean(orgId));
@@ -341,30 +343,15 @@ export default function AggregationsPage() {
           </div>
         )}
 
-        {pagination && pagination.pages > 1 && (
-          <div className="px-4 py-3 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between text-xs text-slate-500">
-            <span>
-              Page {pagination.currentPage} of {pagination.pages}
-            </span>
-            <div className="flex gap-1.5">
-              <button
-                type="button"
-                disabled={page <= 1}
-                onClick={() => setPage((p) => p - 1)}
-                className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 disabled:opacity-40 cursor-pointer"
-              >
-                <ChevronLeft className="w-4 h-4" />
-              </button>
-              <button
-                type="button"
-                disabled={page >= pagination.pages}
-                onClick={() => setPage((p) => p + 1)}
-                className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 disabled:opacity-40 cursor-pointer"
-              >
-                <ChevronRight className="w-4 h-4" />
-              </button>
-            </div>
-          </div>
+        {pagination && pagination.total > 0 && (
+          <PaginationBar
+            currentPage={pagination.currentPage}
+            totalPages={pagination.pages}
+            totalItems={pagination.total}
+            pageSize={pageSize}
+            onPageChange={setPage}
+            onPageSizeChange={setPageSize}
+          />
         )}
       </div>
 

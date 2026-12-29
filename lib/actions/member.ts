@@ -44,6 +44,8 @@ export async function getMemberActivity(userId: string) {
         .limit(200)
         .lean(),
       Loan.find({ userId: userObjId, status: { $ne: "DELETED" } })
+        .populate("approvedByIds", "name committeeRole")
+        .populate("verifiedById", "name")
         .sort({ createdAt: -1 })
         .limit(50)
         .lean(),

@@ -1,5 +1,11 @@
 import mongoose, { Schema, Document } from "mongoose";
 
+export type LoanRepaymentIntent =
+  | "INTEREST_ONLY"
+  | "RENEWAL"
+  | "PARTIAL"
+  | "FULL_SETTLEMENT";
+
 export interface ILoanPayment {
   _id?: mongoose.Types.ObjectId;
   date: Date;
@@ -13,6 +19,8 @@ export interface ILoanPayment {
     | "ADVANCE"
     | "ORGANIZATION";
   proof?: string;
+  remarks?: string;
+  intendedAction?: LoanRepaymentIntent;
   verified: boolean;
 }
 
@@ -159,6 +167,11 @@ const LoanSchema: Schema = new Schema(
           required: true,
         },
         proof: { type: String },
+        remarks: { type: String },
+        intendedAction: {
+          type: String,
+          enum: ["INTEREST_ONLY", "RENEWAL", "PARTIAL", "FULL_SETTLEMENT"],
+        },
         verified: { type: Boolean, default: false },
       },
     ],

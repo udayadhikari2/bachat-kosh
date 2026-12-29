@@ -10,6 +10,7 @@ import dotenv from "dotenv";
 import fs from "fs";
 import path from "path";
 import mongoose from "mongoose";
+import { ensureReliableDns } from "@/lib/db";
 import Organization from "@/lib/models/Organization";
 import User from "@/lib/models/User";
 import Deposit from "@/lib/models/Deposit";
@@ -32,6 +33,7 @@ async function runAudit() {
     process.exit(1);
   }
 
+  ensureReliableDns(true);
   await mongoose.connect(mongoUrl);
   console.log("Connected (READ-ONLY audit mode). Scanning collections...\n");
 

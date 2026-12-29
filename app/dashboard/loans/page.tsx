@@ -18,10 +18,16 @@ import {
   Landmark,
   Clock,
   Eye,
+  Receipt,
+  UserCircle2,
 } from "lucide-react";
 import PageHeader from "@/components/dashboard/PageHeader";
 import LoanSettleModal from "@/components/dashboard/LoanSettleModal";
 import Loan360Drawer from "@/components/dashboard/Loan360Drawer";
+import Member360Drawer from "@/components/dashboard/Member360Drawer";
+import { MemberAvatar } from "@/components/ui/MemberAvatar";
+import { PaginationBar } from "@/components/ui/PaginationBar";
+import { ProofViewerModal } from "@/components/ui/ProofViewerModal";
 import { StatCard, StatusBadge, EmptyState, TableSkeleton, formatRs } from "@/components/ui/Primitives";
 import { AppModal } from "@/components/ui/Modal";
 import { MemberSearchPicker } from "@/components/ui/MemberSearchPicker";
@@ -53,27 +59,35 @@ export default function LoansPage() {
 
   const [tab, setTab] = useState<"active" | "history">("active");
   const [statusFilter, setStatusFilter] = useState("all");
+  const [onlyPendingReceipts, setOnlyPendingReceipts] = useState(false);
   const [search, setSearch] = useState("");
   const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(30);
 
   const { data, isLoading, isFetching } = useLoansQuery({
     tab,
     status: statusFilter,
     search: search.trim() || undefined,
     page,
-    limit: 20,
+    limit: pageSize,
   });
   const { data: members = [] } = useUsersQuery(orgId, Boolean(orgId));
   const { data: analytics } = useAnalyticsQuery();
   const invalidateFinance = useInvalidateFinance();
 
-  const loans = data?.data || [];
+  const rawLoans = data?.data || [];
+  const pendingReceiptLoans = rawLoans.filter(
+    (l: any) => (l.stats?.pendingUnverifiedTotal || 0) > 0
+  );
+  const loans = onlyPendingReceipts ? pendingReceiptLoans : rawLoans;
   const pagination = data?.pagination;
   const health = data?.health;
 
   // Modals
   const [settleLoanTarget, setSettleLoanTarget] = useState<any | null>(null);
   const [loan360Id, setLoan360Id] = useState<string | null>(null);
+  const [member360Id, setMember360Id] = useState<string | null>(null);
+  const [quickProof, setQuickProof] = useState<{ url: string; title: string } | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [calcOpen, setCalcOpen] = useState(false);
   const [activateTarget, setActivateTarget] = useState<any | null>(null);
@@ -244,6 +258,37 @@ export default function LoansPage() {
       {/* Liquidity & Portfolio Health Bar */}
       {analytics?.loanAging && <LiquidityAndLoanAgingCard aging={analytics.loanAging} />}
 
+      {/* Highlighted Pending Member Repayment Receipts Banner */}
+      {tab === "active" && pendingReceiptLoans.length > 0 && (
+        <div className="p-4 rounded-2xl border border-amber-200 dark:border-amber-500/30 bg-amber-50/75 dark:bg-amber-500/10 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div className="w-9 h-9 rounded-xl bg-amber-100 dark:bg-amber-500/20 text-amber-700 dark:text-amber-300 flex items-center justify-center shrink-0">
+              <Receipt className="w-5 h-5" />
+            </div>
+            <div>
+              <p className="text-sm font-bold text-amber-950 dark:text-amber-100">
+                {pendingReceiptLoans.length} Member Loan Repayment Receipt
+                {pendingReceiptLoans.length === 1 ? "" : "s"} Awaiting Verification
+              </p>
+              <p className="text-xs text-amber-800 dark:text-amber-300">
+                Inspect submitted transaction screenshots and approve or reject directly below.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setOnlyPendingReceipts((v) => !v)}
+            className={`px-3.5 py-1.5 rounded-xl text-xs font-semibold cursor-pointer ${
+              onlyPendingReceipts
+                ? "bg-amber-700 text-white"
+                : "bg-amber-600 hover:bg-amber-700 text-white"
+            }`}
+          >
+            {onlyPendingReceipts ? "Show All Active Loans" : "View Pending Receipts Only"}
+          </button>
+        </div>
+      )}
+
       {/* Tabs + Search */}
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2">
@@ -252,6 +297,7 @@ export default function LoansPage() {
               type="button"
               onClick={() => {
                 setTab("active");
+                setOnlyPendingReceipts(false);
                 setPage(1);
               }}
               className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold cursor-pointer ${
@@ -266,6 +312,7 @@ export default function LoansPage() {
               type="button"
               onClick={() => {
                 setTab("history");
+                setOnlyPendingReceipts(false);
                 setPage(1);
               }}
               className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold cursor-pointer ${
@@ -279,21 +326,41 @@ export default function LoansPage() {
           </div>
 
           {tab === "active" && (
-            <select
-              aria-label="Filter loan status"
-              value={statusFilter}
-              onChange={(e) => {
-                setStatusFilter(e.target.value);
-                setPage(1);
-              }}
-              className="h-9 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold cursor-pointer"
-            >
-              <option value="all">All Active/Pending</option>
-              <option value="PENDING">Pending Approval</option>
-              <option value="APPROVED">Approved (Disburse)</option>
-              <option value="ACTIVE">Active</option>
-              <option value="OVERDUE">Overdue</option>
-            </select>
+            <>
+              <select
+                aria-label="Filter loan status"
+                value={statusFilter}
+                onChange={(e) => {
+                  setStatusFilter(e.target.value);
+                  setPage(1);
+                }}
+                className="h-9 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold cursor-pointer"
+              >
+                <option value="all">All Active/Pending</option>
+                <option value="PENDING">Pending Approval</option>
+                <option value="APPROVED">Approved (Disburse)</option>
+                <option value="ACTIVE">Active</option>
+                <option value="OVERDUE">Overdue</option>
+              </select>
+
+              <button
+                type="button"
+                onClick={() => setOnlyPendingReceipts((v) => !v)}
+                className={`h-9 px-3 rounded-xl border text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer ${
+                  onlyPendingReceipts
+                    ? "border-amber-500 bg-amber-50 dark:bg-amber-500/15 text-amber-800 dark:text-amber-300"
+                    : "border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300"
+                }`}
+              >
+                <Receipt className="w-3.5 h-3.5" />
+                Pending Receipts
+                {pendingReceiptLoans.length > 0 && (
+                  <span className="px-1.5 py-0.2 rounded-full bg-amber-600 text-white text-[10px] font-bold tabular-nums">
+                    {pendingReceiptLoans.length}
+                  </span>
+                )}
+              </button>
+            </>
           )}
 
           {tab === "history" && isPrimaryAdmin && loans.length > 0 && (
@@ -341,18 +408,40 @@ export default function LoansPage() {
                 return (
                   <div key={loan._id} className="p-4 space-y-2.5">
                     <div className="flex items-start justify-between gap-2">
-                      <button
-                        type="button"
-                        onClick={() => setLoan360Id(loan._id)}
-                        className="text-left min-w-0 cursor-pointer"
-                      >
-                        <p className="font-semibold text-sm text-slate-900 dark:text-white truncate">
-                          {loan.userId?.name || "Unknown"}
-                        </p>
-                        <p className="text-xs text-slate-500 truncate">
-                          #{loan.userId?.accountNumber || "N/A"} • {loan.reason}
-                        </p>
-                      </button>
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <MemberAvatar
+                          src={loan.userId?.profileImage}
+                          name={loan.userId?.name}
+                          accountNumber={loan.userId?.accountNumber}
+                          size="md"
+                        />
+                        <div className="min-w-0">
+                          <button
+                            type="button"
+                            onClick={() => setLoan360Id(loan._id)}
+                            className="text-left block w-full cursor-pointer"
+                          >
+                            <p className="font-semibold text-sm text-slate-900 dark:text-white truncate">
+                              {loan.userId?.name || "Unknown"}
+                            </p>
+                          </button>
+                          <div className="flex items-center gap-1.5 text-xs text-slate-500">
+                            <span className="truncate">
+                              #{loan.userId?.accountNumber || "N/A"} • {loan.reason}
+                            </span>
+                            {loan.userId?._id && (
+                              <button
+                                type="button"
+                                onClick={() => setMember360Id(loan.userId._id)}
+                                className="inline-flex items-center gap-0.5 text-[11px] font-semibold text-emerald-600 dark:text-emerald-400 hover:underline shrink-0 cursor-pointer"
+                              >
+                                <UserCircle2 className="w-3 h-3" />
+                                Profile
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      </div>
                       <StatusBadge status={st?.isOverdue ? "OVERDUE" : loan.status} />
                     </div>
                     <div className="grid grid-cols-3 gap-2 text-xs">
@@ -373,6 +462,26 @@ export default function LoansPage() {
                         </strong>
                       </div>
                     </div>
+                    {(loan.status === "ACTIVE" || loan.status === "OVERDUE") && st && (
+                      <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                        <span className="px-2 py-0.5 rounded-md bg-indigo-50 dark:bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 font-bold tabular-nums">
+                          {st.daysSinceLastRenewal !== null
+                            ? `${st.daysSinceLastRenewal}d since renewal`
+                            : `${st.daysSinceActivation}d since activation`}
+                        </span>
+                        <span
+                          className={`px-2 py-0.5 rounded-md font-semibold tabular-nums ${
+                            st.isOverdue
+                              ? "bg-rose-50 text-rose-700 dark:bg-rose-500/15 dark:text-rose-300"
+                              : "bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300"
+                          }`}
+                        >
+                          {st.daysRemaining < 0
+                            ? `${Math.abs(st.daysRemaining)}d overdue`
+                            : `${st.daysRemaining}d left`}
+                        </span>
+                      </div>
+                    )}
                     <div className="flex flex-wrap justify-end gap-1.5 pt-1">
                       <button
                         type="button"
@@ -404,13 +513,34 @@ export default function LoansPage() {
                         </button>
                       )}
                       {(loan.status === "ACTIVE" || loan.status === "OVERDUE") && (
-                        <button
-                          type="button"
-                          onClick={() => setSettleLoanTarget(loan)}
-                          className="px-3 py-1 rounded-lg bg-emerald-600 text-white text-xs font-semibold cursor-pointer"
-                        >
-                          Settle
-                        </button>
+                        <>
+                          {(loan.payments || []).find((p: any) => !p.verified && p.proof) && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const p = (loan.payments || []).find(
+                                  (x: any) => !x.verified && x.proof
+                                );
+                                if (p?.proof) {
+                                  setQuickProof({
+                                    url: p.proof,
+                                    title: `${loan.userId?.name || "Member"} — Pending Receipt (${formatRs(p.amount)})`,
+                                  });
+                                }
+                              }}
+                              className="px-2.5 py-1 rounded-lg bg-amber-600 text-white text-xs font-semibold cursor-pointer"
+                            >
+                              Receipt
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => setSettleLoanTarget(loan)}
+                            className="px-3 py-1 rounded-lg bg-emerald-600 text-white text-xs font-semibold cursor-pointer"
+                          >
+                            {st?.pendingUnverifiedTotal > 0 ? "Review & Settle" : "Settle"}
+                          </button>
+                        </>
                       )}
                     </div>
                   </div>
@@ -422,14 +552,14 @@ export default function LoansPage() {
             <div className={`hidden md:block overflow-x-auto ${isFetching ? "opacity-75" : ""}`}>
             <table className="w-full text-left border-collapse">
               <thead>
-                <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                  <th className="px-4 py-3">Borrower</th>
-                  <th className="px-4 py-3">Activated / Due</th>
-                  <th className="px-4 py-3 text-right">Principal</th>
-                  <th className="px-4 py-3 text-right">Accrued Int. &amp; Fees</th>
-                  <th className="px-4 py-3 text-right">Outstanding</th>
-                  <th className="px-4 py-3">Status</th>
-                  <th className="px-4 py-3 text-right">Actions</th>
+                <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                  <th className="px-3 py-3 w-[195px]">Borrower</th>
+                  <th className="px-3 py-3">Days / Dates</th>
+                  <th className="px-3 py-3 text-right">Principal</th>
+                  <th className="px-3 py-3 text-right">Int. &amp; Fees</th>
+                  <th className="px-3 py-3 text-right">Outstanding</th>
+                  <th className="px-3 py-3">Status</th>
+                  <th className="px-3 py-3 text-right">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-sm">
@@ -440,38 +570,120 @@ export default function LoansPage() {
                       key={loan._id}
                       className="hover:bg-slate-50/80 dark:hover:bg-slate-800/40 transition-colors"
                     >
-                      <td className="px-4 py-3.5">
-                        <button
-                          type="button"
-                          onClick={() => setLoan360Id(loan._id)}
-                          className="text-left group cursor-pointer"
-                        >
-                          <p className="font-semibold text-slate-900 dark:text-white group-hover:text-emerald-600 dark:group-hover:text-emerald-400 transition-colors">
-                            {loan.userId?.name || "Unknown"}
-                          </p>
-                          <p className="text-xs text-slate-500">
-                            #{loan.userId?.accountNumber || "N/A"} • {loan.reason}
-                          </p>
-                        </button>
+                      <td className="px-3 py-3 w-[195px] max-w-[195px]">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <MemberAvatar
+                            src={loan.userId?.profileImage}
+                            name={loan.userId?.name}
+                            accountNumber={loan.userId?.accountNumber}
+                            size="sm"
+                          />
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center gap-1 min-w-0">
+                              <button
+                                type="button"
+                                onClick={() => setLoan360Id(loan._id)}
+                                title={loan.userId?.name || "Unknown"}
+                                className="text-left text-xs font-bold text-slate-900 dark:text-white hover:text-emerald-600 dark:hover:text-emerald-400 transition-colors truncate cursor-pointer"
+                              >
+                                {loan.userId?.name || "Unknown"}
+                              </button>
+                              {loan.userId?._id && (
+                                <button
+                                  type="button"
+                                  onClick={() => setMember360Id(loan.userId._id)}
+                                  title="Open Member 360° Profile"
+                                  className="inline-flex items-center px-1 py-0.5 rounded bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-500/25 text-[9px] font-bold shrink-0 cursor-pointer"
+                                >
+                                  <UserCircle2 className="w-3 h-3" />
+                                </button>
+                              )}
+                            </div>
+                            <p
+                              title={`#${loan.userId?.accountNumber || "N/A"} • ${loan.reason || ""}`}
+                              className="text-[11px] text-slate-500 truncate"
+                            >
+                              #{loan.userId?.accountNumber || "N/A"}
+                              {loan.reason ? ` • ${loan.reason}` : ""}
+                            </p>
+                          </div>
+                        </div>
                       </td>
-                      <td className="px-4 py-3.5 text-xs">
-                        <p className="font-medium text-slate-800 dark:text-slate-200">
-                          {loan.activatedAt ? formatNepaliDate(loan.activatedAt) : "Not active"}
+                      <td className="px-3 py-3 text-xs">
+                        {(loan.status === "ACTIVE" || loan.status === "OVERDUE") && st && (
+                          <div className="flex flex-wrap items-center gap-1 mb-1">
+                            <span
+                              title={
+                                st.daysSinceLastRenewal !== null
+                                  ? `Renewed ${formatNepaliDate(st.lastRenewalDate)} (${st.daysSinceActivation} total days since activation)`
+                                  : `Activated ${formatNepaliDate(loan.activatedAt)}`
+                              }
+                              className="px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 text-[11px] font-bold tabular-nums"
+                            >
+                              {st.daysSinceLastRenewal !== null
+                                ? `${st.daysSinceLastRenewal}d since renewal`
+                                : `${st.daysSinceActivation}d since activation`}
+                            </span>
+                            <span
+                              className={`px-1.5 py-0.5 rounded text-[10px] font-semibold tabular-nums ${
+                                st.isOverdue
+                                  ? "bg-rose-50 text-rose-700 dark:bg-rose-500/15 dark:text-rose-300"
+                                  : "bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300"
+                              }`}
+                            >
+                              {st.daysRemaining < 0
+                                ? `${Math.abs(st.daysRemaining)}d overdue`
+                                : `${st.daysRemaining}d left`}
+                            </span>
+                          </div>
+                        )}
+                        <p
+                          title={loan.activatedAt ? formatNepaliDate(loan.activatedAt) : ""}
+                          className="text-[11px] text-slate-600 dark:text-slate-300 whitespace-nowrap"
+                        >
+                          {st?.lastRenewalDate
+                            ? `Ren: ${formatNepaliDate(st.lastRenewalDate, { includeAd: false })}`
+                            : loan.activatedAt
+                              ? `Act: ${formatNepaliDate(loan.activatedAt, { includeAd: false })}`
+                              : "Not active"}
+                          {st?.renewalCount > 0 && (
+                            <span className="ml-1 text-[10px] text-indigo-600 dark:text-indigo-400 font-semibold">
+                              ({st.renewalCount}× • {st.daysSinceActivation}d total)
+                            </span>
+                          )}
                         </p>
                         {loan.dueDate && (
-                          <p className="text-slate-500">Due: {formatNepaliDate(loan.dueDate)}</p>
+                          <p
+                            title={formatNepaliDate(loan.dueDate)}
+                            className={`text-[11px] whitespace-nowrap ${
+                              st?.isOverdue
+                                ? "text-rose-600 dark:text-rose-400 font-semibold"
+                                : "text-slate-500"
+                            }`}
+                          >
+                            Due: {formatNepaliDate(loan.dueDate, { includeAd: false })}
+                          </p>
                         )}
+                        {(loan.status === "ACTIVE" || loan.status === "OVERDUE") &&
+                          st?.hasInterestPaidWithoutRenewal && (
+                            <span
+                              title="Interest paid without renewal fee — original duration unchanged"
+                              className="inline-block mt-0.5 px-1.5 py-0.2 rounded text-[10px] font-semibold bg-blue-50 text-blue-700 dark:bg-blue-500/15 dark:text-blue-300"
+                            >
+                              Int. Paid • No Renewal
+                            </span>
+                          )}
                       </td>
-                      <td className="px-4 py-3.5 text-right tabular-nums font-semibold">
+                      <td className="px-3 py-3 text-right tabular-nums font-semibold whitespace-nowrap text-xs sm:text-sm">
                         {formatRs(loan.principalAmount)}
                       </td>
-                      <td className="px-4 py-3.5 text-right tabular-nums text-xs">
+                      <td className="px-3 py-3 text-right tabular-nums text-xs whitespace-nowrap">
                         <p className="font-semibold text-blue-600 dark:text-blue-400">
                           {formatRs((st?.unpaidBaseInterest || 0) + (st?.unpaidPenaltyInterest || 0))}
                         </p>
-                        <p className="text-slate-500">{st?.totalDays || 0}d elapsed</p>
+                        <p className="text-[11px] text-slate-500">{st?.totalDays || 0}d accrued</p>
                       </td>
-                      <td className="px-4 py-3.5 text-right tabular-nums font-bold text-slate-900 dark:text-white">
+                      <td className="px-3 py-3 text-right tabular-nums font-bold text-slate-900 dark:text-white whitespace-nowrap text-xs sm:text-sm">
                         {formatRs(st?.outstandingAmount ?? loan.balanceAmount)}
                         {st?.pendingUnverifiedTotal > 0 && (
                           <span className="block text-[11px] font-semibold text-amber-600 dark:text-amber-400">
@@ -479,10 +691,10 @@ export default function LoansPage() {
                           </span>
                         )}
                       </td>
-                      <td className="px-4 py-3.5">
+                      <td className="px-3 py-3">
                         <StatusBadge status={st?.isOverdue ? "OVERDUE" : loan.status} />
                       </td>
-                      <td className="px-4 py-3.5 text-right">
+                      <td className="px-3 py-3 text-right">
                         <div className="inline-flex items-center gap-1.5">
                           <button
                             type="button"
@@ -525,13 +737,36 @@ export default function LoansPage() {
                             </button>
                           )}
                           {(loan.status === "ACTIVE" || loan.status === "OVERDUE") && (
-                            <button
-                              type="button"
-                              onClick={() => setSettleLoanTarget(loan)}
-                              className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold cursor-pointer"
-                            >
-                              Settle
-                            </button>
+                            <>
+                              {(loan.payments || []).find((p: any) => !p.verified && p.proof) && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const p = (loan.payments || []).find(
+                                      (x: any) => !x.verified && x.proof
+                                    );
+                                    if (p?.proof) {
+                                      setQuickProof({
+                                        url: p.proof,
+                                        title: `${loan.userId?.name || "Member"} — Submitted Receipt (${formatRs(p.amount)})`,
+                                      });
+                                    }
+                                  }}
+                                  title="View Member Submitted Payment Screenshot"
+                                  className="px-2.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                                >
+                                  <Receipt className="w-3.5 h-3.5" />
+                                  Receipt
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => setSettleLoanTarget(loan)}
+                                className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold cursor-pointer"
+                              >
+                                {st?.pendingUnverifiedTotal > 0 ? "Review & Settle" : "Settle"}
+                              </button>
+                            </>
                           )}
                           {isPrimaryAdmin &&
                             (loan.payments || []).some((p: any) => p.verified) &&
@@ -568,34 +803,25 @@ export default function LoansPage() {
           </>
         )}
 
-        {pagination && pagination.pages > 1 && (
-          <div className="px-4 py-3 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between text-xs text-slate-500">
-            <span>
-              Page {pagination.currentPage} of {pagination.pages} ({pagination.total} loans)
-            </span>
-            <div className="flex gap-1.5">
-              <button
-                type="button"
-                disabled={page <= 1}
-                onClick={() => setPage((p) => p - 1)}
-                aria-label="Previous page"
-                className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 disabled:opacity-40 cursor-pointer"
-              >
-                <ChevronLeft className="w-4 h-4" />
-              </button>
-              <button
-                type="button"
-                disabled={page >= pagination.pages}
-                onClick={() => setPage((p) => p + 1)}
-                aria-label="Next page"
-                className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 disabled:opacity-40 cursor-pointer"
-              >
-                <ChevronRight className="w-4 h-4" />
-              </button>
-            </div>
-          </div>
+        {pagination && pagination.total > 0 && (
+          <PaginationBar
+            currentPage={pagination.currentPage}
+            totalPages={pagination.pages}
+            totalItems={pagination.total}
+            pageSize={pageSize}
+            onPageChange={setPage}
+            onPageSizeChange={setPageSize}
+          />
         )}
       </div>
+
+      {/* Quick Proof Viewer for Pending Member Loan Receipts */}
+      <ProofViewerModal
+        depositId={null}
+        directUrl={quickProof?.url || null}
+        title={quickProof?.title || "Loan Repayment Receipt"}
+        onClose={() => setQuickProof(null)}
+      />
 
       {/* Loan 360° Dossier Drawer */}
       <Loan360Drawer
@@ -864,6 +1090,13 @@ export default function LoansPage() {
         description="Completed loans will be archived from view without modifying any historical Bank Ledger closing balances."
         confirmLabel="Archive All"
         danger={false}
+      />
+      <Member360Drawer
+        userId={member360Id}
+        allMembers={members}
+        isPrimaryAdmin={isPrimaryAdmin}
+        onClose={() => setMember360Id(null)}
+        onSelectMember={(id) => setMember360Id(id)}
       />
     </div>
   );

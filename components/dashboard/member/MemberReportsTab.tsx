@@ -11,14 +11,11 @@ import {
   CheckCircle2,
   HandCoins,
   Loader2,
+  Lock,
+  ShieldCheck,
 } from "lucide-react";
-import { NepaliMonthPicker } from "@/components/ui/NepaliMonthPicker";
 import { StatusBadge, TableSkeleton, formatRs } from "@/components/ui/Primitives";
-import {
-  formatNepaliDate,
-  getCurrentNepaliDate,
-  getPreviousNepaliMonth,
-} from "@/lib/domain/nepali-date";
+import { formatNepaliDate, getPreviousNepaliMonth } from "@/lib/domain/nepali-date";
 import { useMemberReportQuery } from "@/hooks/queries/useDashboardQueries";
 
 export default function MemberReportsTab({
@@ -28,14 +25,20 @@ export default function MemberReportsTab({
   activeUserId: string;
   organization: any;
 }) {
-  const todayBs = getCurrentNepaliDate();
-  const [month, setMonth] = useState(todayBs.monthName || "Baisakh");
-  const [year, setYear] = useState(todayBs.year || 2083);
+  // Empty string tells API to return the latest OFFICIALLY PUBLISHED audit month automatically!
+  const [selectedMonth, setSelectedMonth] = useState<string>("");
   const [downloading, setDownloading] = useState(false);
 
-  const monthStr = `${month} ${year}`;
-  const prevLabel = `Up to ${getPreviousNepaliMonth(monthStr)}`;
-  const { data, isLoading } = useMemberReportQuery(monthStr, activeUserId, Boolean(activeUserId));
+  const { data, isLoading } = useMemberReportQuery(
+    selectedMonth || "latest",
+    activeUserId,
+    Boolean(activeUserId)
+  );
+
+  const isPublished = data?.isPublished === true;
+  const availableMonths: string[] = [...(data?.availableMonths || [])].reverse(); // newest published first
+  const monthStr = data?.month || data?.latestPublishedMonthStr || "";
+  const prevLabel = monthStr ? `Up to ${getPreviousNepaliMonth(monthStr)}` : "Previous";
 
   const orgInfo = data?.organization;
   const coop = data?.cooperative;
@@ -43,11 +46,6 @@ export default function MemberReportsTab({
   const ledger = coop?.ledgerSummary;
   const stats = coop?.stats;
   const nav = coop?.nav;
-
-  const baselineMonth =
-    orgInfo?.baseline?.month || organization?.financials?.initialOpeningMonth || "";
-  const baselineYear =
-    orgInfo?.baseline?.year || organization?.financials?.initialOpeningYear || 0;
 
   const collectionRows = [
     {
@@ -95,7 +93,7 @@ export default function MemberReportsTab({
   ];
 
   const handleDownloadPdf = async () => {
-    if (!data) return;
+    if (!data || !isPublished) return;
     setDownloading(true);
     try {
       const [{ default: jsPDF }, { default: autoTable }] = await Promise.all([
@@ -112,23 +110,27 @@ export default function MemberReportsTab({
 
       doc.setFontSize(11);
       doc.setTextColor(15, 23, 42);
-      doc.text(`MONTHLY AUDITED FINANCIAL REPORT — ${monthStr.toUpperCase()}`, 14, 23);
+      doc.text(`OFFICIAL PUBLISHED AUDIT REPORT — ${monthStr.toUpperCase()}`, 14, 23);
 
       doc.setFontSize(8.5);
       doc.setTextColor(100, 116, 139);
       doc.text(
-        `Member: ${member?.name || "Member"} (#${member?.accountNumber || "—"})  |  Generated: ${formatNepaliDate(new Date())}`,
+        `Member: ${member?.name || "Member"} (#${member?.accountNumber || "—"})  |  Published: ${
+          data.publishedAt ? formatNepaliDate(data.publishedAt) : formatNepaliDate(new Date())
+        }`,
         14,
         29
       );
 
-      // 1. Personal Member Audit Summary
       autoTable(doc, {
         startY: 34,
         head: [["My Audited Member Summary", "Value"]],
         body: [
           ["Member Name & Account", `${member?.name || "—"} (#${member?.accountNumber || "—"})`],
           ["Cumulative Approved Savings", formatRs(member?.cumulativeSavings)],
+          ...(member?.entryNavPaid > 0
+            ? [["Entry NAV Capital Buy-In", formatRs(member.entryNavPaid)]]
+            : []),
           ["Current Advance Credit Wallet", formatRs(member?.advanceBalance)],
           ["Estimated Cooperative Share (NAV)", formatRs(nav?.perMemberNetAssets)],
           [
@@ -148,7 +150,6 @@ export default function MemberReportsTab({
 
       const y1 = (doc as any).lastAutoTable?.finalY || 95;
 
-      // 2. Cooperative Collection Statement
       autoTable(doc, {
         startY: y1 + 8,
         head: [["Cooperative Audited Collection", prevLabel, monthStr, "Cumulative Up To"]],
@@ -171,7 +172,6 @@ export default function MemberReportsTab({
 
       const y2 = (doc as any).lastAutoTable?.finalY || 170;
 
-      // 3. Bank Cashbook & Cooperative NAV
       autoTable(doc, {
         startY: y2 + 8,
         head: [["Cooperative Bank Cashbook & Valuation", "Amount (NPR)"]],
@@ -209,81 +209,107 @@ export default function MemberReportsTab({
 
   return (
     <div className="space-y-6">
-      {/* Header & Controls */}
+      {/* Header & Published-Only Month Controls */}
       <div className="no-print flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
           <h1 className="text-xl font-extrabold text-slate-900 dark:text-white">
-            Monthly Audited Reports
+            Published Monthly Audited Reports
           </h1>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            View and download the official audited cooperative statement and your personal monthly
-            summary.
+            {isPublished
+              ? `Showing officially audited & published statements up to ${data.latestPublishedMonthStr}.`
+              : "Audited statements become available here as soon as published by your administrator."}
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <NepaliMonthPicker
-            month={month}
-            year={year}
-            baselineMonth={baselineMonth}
-            baselineYear={baselineYear}
-            onChange={(m, y) => {
-              setMonth(m);
-              setYear(y);
-            }}
-          />
-          <button
-            type="button"
-            onClick={() => window.print()}
-            disabled={isLoading || !data}
-            className="h-9 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-          >
-            <Printer className="w-4 h-4" />
-            Print
-          </button>
-          <button
-            type="button"
-            onClick={handleDownloadPdf}
-            disabled={isLoading || !data || downloading}
-            className="h-9 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-          >
-            {downloading ? (
-              <Loader2 className="w-4 h-4 animate-spin" />
-            ) : (
-              <FileDown className="w-4 h-4" />
-            )}
-            Download Audited PDF
-          </button>
-        </div>
+        {isPublished && (
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              aria-label="Select published audited month"
+              value={monthStr}
+              onChange={(e) => setSelectedMonth(e.target.value)}
+              className="h-9 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold cursor-pointer"
+            >
+              {availableMonths.map((m) => (
+                <option key={m} value={m}>
+                  {m}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              onClick={() => window.print()}
+              disabled={isLoading || !data}
+              className="h-9 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              <Printer className="w-4 h-4" />
+              Print
+            </button>
+            <button
+              type="button"
+              onClick={handleDownloadPdf}
+              disabled={isLoading || !data || downloading}
+              className="h-9 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              {downloading ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <FileDown className="w-4 h-4" />
+              )}
+              Download Audited PDF
+            </button>
+          </div>
+        )}
       </div>
 
-      {/* Printable Official Audited Report */}
-      <div className="print-only-container rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 sm:p-8 shadow-xs space-y-6">
-        <div className="border-b-2 border-slate-200 dark:border-slate-800 pb-4 flex flex-wrap items-start justify-between gap-4">
-          <div>
-            <p className="text-xs font-bold uppercase tracking-wider text-emerald-600 dark:text-emerald-400">
-              {orgInfo?.name || organization?.name || "Hamro Bachat Cooperative"}
-            </p>
-            <h2 className="text-lg sm:text-xl font-extrabold text-slate-900 dark:text-white mt-0.5">
-              Official Monthly Audited Statement — {monthStr}
-            </h2>
-            <p className="text-xs text-slate-500 mt-0.5">
-              Prepared for {member?.name || "Member"} (#{member?.accountNumber || "—"})
-            </p>
-          </div>
-          <div className="text-right text-xs text-slate-500 space-y-0.5">
-            <p>Bank: {orgInfo?.bankDetails?.bankName || "—"}</p>
-            <p>Generated: {formatNepaliDate(new Date())}</p>
-          </div>
-        </div>
-
-        {isLoading ? (
+      {/* Main Report Surface */}
+      {isLoading ? (
+        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6">
           <TableSkeleton rows={6} />
-        ) : !data ? (
-          <p className="text-sm text-slate-500 py-8 text-center">
-            No report data available for {monthStr}.
+        </div>
+      ) : !isPublished ? (
+        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-10 text-center space-y-3">
+          <div className="w-12 h-12 rounded-2xl bg-slate-100 dark:bg-slate-800 text-slate-500 flex items-center justify-center mx-auto">
+            <Lock className="w-6 h-6" />
+          </div>
+          <h2 className="text-base font-bold text-slate-900 dark:text-white">
+            No Audited Monthly Report Published Yet
+          </h2>
+          <p className="text-xs text-slate-500 max-w-md mx-auto leading-relaxed">
+            Your cooperative administrator has not published a monthly audit cutoff yet. Only
+            officially audited and published months are shown here. You will receive an instant
+            notification as soon as the next audit is published.
           </p>
-        ) : (
+        </div>
+      ) : (
+        <div className="print-only-container rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 sm:p-8 shadow-xs space-y-6">
+          <div className="border-b-2 border-slate-200 dark:border-slate-800 pb-4 flex flex-wrap items-start justify-between gap-4">
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <p className="text-xs font-bold uppercase tracking-wider text-emerald-600 dark:text-emerald-400">
+                  {orgInfo?.name || organization?.name || "Hamro Bachat Cooperative"}
+                </p>
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-300">
+                  <ShieldCheck className="w-3 h-3" />
+                  Published Audit
+                </span>
+              </div>
+              <h2 className="text-lg sm:text-xl font-extrabold text-slate-900 dark:text-white mt-0.5">
+                Official Monthly Audited Statement — {monthStr}
+              </h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Prepared for {member?.name || "Member"} (#{member?.accountNumber || "—"})
+              </p>
+            </div>
+            <div className="text-right text-xs text-slate-500 space-y-0.5">
+              <p>Bank: {orgInfo?.bankDetails?.bankName || "—"}</p>
+              <p>
+                Published:{" "}
+                {data.publishedAt ? formatNepaliDate(data.publishedAt) : formatNepaliDate(new Date())}
+              </p>
+            </div>
+          </div>
+
           <div className="space-y-6">
             {/* Personal Member Monthly Audit Card */}
             <div className="rounded-xl border border-emerald-200 dark:border-emerald-500/30 bg-emerald-50/50 dark:bg-emerald-500/10 p-4 space-y-3">
@@ -301,7 +327,7 @@ export default function MemberReportsTab({
                 <div className="p-3 rounded-xl bg-white dark:bg-slate-900 border border-emerald-200/70 dark:border-slate-800">
                   <p className="text-[11px] text-slate-500">My Cumulative Savings</p>
                   <p className="font-extrabold tabular-nums text-slate-900 dark:text-white mt-0.5">
-                    {formatRs(member?.cumulativeSavings)}
+                    {formatRs((member?.cumulativeSavings || 0) + (member?.entryNavPaid || 0))}
                   </p>
                 </div>
                 <div className="p-3 rounded-xl bg-white dark:bg-slate-900 border border-emerald-200/70 dark:border-slate-800">
@@ -329,7 +355,6 @@ export default function MemberReportsTab({
                 </div>
               </div>
 
-              {/* Member's deposits inside the selected month */}
               {member?.monthDeposits?.length > 0 ? (
                 <div className="divide-y divide-emerald-200/60 dark:divide-slate-800 rounded-xl bg-white dark:bg-slate-900 border border-emerald-200/70 dark:border-slate-800">
                   {member.monthDeposits.map((d: any) => (
@@ -442,7 +467,6 @@ export default function MemberReportsTab({
               </table>
             </div>
 
-            {/* Cooperative Valuation Footer Strip */}
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-sm">
               <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 flex items-center justify-between">
                 <span className="text-xs text-slate-500 flex items-center gap-1.5">
@@ -468,8 +492,8 @@ export default function MemberReportsTab({
               </div>
             </div>
           </div>
-        )}
-      </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -15,14 +15,30 @@ import {
   MessageSquare,
   Camera,
   Smartphone,
+  UserPlus,
+  Check,
+  X,
+  Trash2,
+  Mail,
 } from "lucide-react";
 import { useTheme } from "@/components/providers/ThemeProvider";
+import ChangeEmailCard from "@/components/security/ChangeEmailCard";
+import PasskeyManagerCard from "@/components/security/PasskeyManagerCard";
 import {
   changeUserPassword,
+  removeFamilyMemberLink,
   updateNotificationPreferences,
   updateUser,
 } from "@/lib/actions/user";
+import {
+  cancelFamilyLinkRequest,
+  respondFamilyLinkRequest,
+  sendFamilyLinkRequest,
+  updateFamilyLinkEmailCc,
+  updateMasterFamilyEmailCc,
+} from "@/lib/actions/family";
 import { sendNotification } from "@/lib/actions/notification";
+import { useFamilyRequestsQuery } from "@/hooks/queries/useDashboardQueries";
 
 export default function MemberSettingsTab({
   memberData,
@@ -46,6 +62,9 @@ export default function MemberSettingsTab({
   const [nickname, setNickname] = useState(user?.nickname || "");
   const [phoneNumber, setPhoneNumber] = useState(user?.phoneNumber || "");
   const [allowFamilySwitch, setAllowFamilySwitch] = useState(Boolean(user?.allowFamilySwitch));
+  const [allowFamilyEmailCc, setAllowFamilyEmailCc] = useState(
+    user?.allowFamilyEmailCc !== false
+  );
   const [avatarFile, setAvatarFile] = useState<File | null>(null);
   const [avatarPreview, setAvatarPreview] = useState<string | null>(null);
   const [savingProfile, setSavingProfile] = useState(false);
@@ -65,7 +84,97 @@ export default function MemberSettingsTab({
   const [disputeMsg, setDisputeMsg] = useState("");
   const [sendingDispute, setSendingDispute] = useState(false);
 
+  // Mutual-approval Family Link Request form
+  const [linkAccNo, setLinkAccNo] = useState("");
+  const [linkRelation, setLinkRelation] = useState("Spouse");
+  const [sendingLinkReq, setSendingLinkReq] = useState(false);
+  const { data: familyReqs, refetch: refetchFamilyReqs } = useFamilyRequestsQuery(
+    Boolean(sessionUser?.id && !sessionUser?.isMinor)
+  );
+
   const familyLinks = user?.familyMembers || [];
+
+  const handleSendFamilyRequest = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!linkAccNo.trim()) return;
+    setSendingLinkReq(true);
+    try {
+      const res = await sendFamilyLinkRequest({
+        targetAccountNumber: linkAccNo.trim(),
+        relationship: linkRelation,
+      });
+      if (!res.success) {
+        toast.error(res.error || "Could not send link request");
+        return;
+      }
+      toast.success("Family link request sent! Waiting for approval from the other account.");
+      setLinkAccNo("");
+      refetchFamilyReqs();
+    } finally {
+      setSendingLinkReq(false);
+    }
+  };
+
+  const handleRespondFamily = async (requestId: string, decision: "APPROVE" | "REJECT") => {
+    const res = await respondFamilyLinkRequest({ requestId, decision });
+    if (!res.success) {
+      toast.error(res.error || "Action failed");
+      return;
+    }
+    toast.success(decision === "APPROVE" ? "Family account linked!" : "Request declined.");
+    refetchFamilyReqs();
+    onRefresh();
+  };
+
+  const handleCancelOutgoing = async (requestId: string) => {
+    const res = await cancelFamilyLinkRequest(requestId);
+    if (!res.success) {
+      toast.error(res.error || "Could not cancel request");
+      return;
+    }
+    toast.success("Outgoing request cancelled.");
+    refetchFamilyReqs();
+  };
+
+  const handleUnlinkFamily = async (memberId: string) => {
+    const res = await removeFamilyMemberLink(user._id, memberId);
+    if (!res.success) {
+      toast.error(("error" in res && res.error) || "Could not unlink account");
+      return;
+    }
+    toast.success("Family account unlinked.");
+    onRefresh();
+  };
+
+  const handleToggleMasterFamilyCc = async (checked: boolean) => {
+    setAllowFamilyEmailCc(checked);
+    const res = await updateMasterFamilyEmailCc(checked);
+    if (!res.success) {
+      setAllowFamilyEmailCc(!checked);
+      toast.error(("error" in res && res.error) || "Could not update family email CC setting");
+      return;
+    }
+    toast.success(
+      checked
+        ? "Family-linked CC emails enabled."
+        : "Family-linked CC emails disabled — emails will be sent individually."
+    );
+    onRefresh();
+  };
+
+  const handleTogglePerLinkCc = async (targetMemberId: string, nextCc: boolean) => {
+    const res = await updateFamilyLinkEmailCc({ targetMemberId, ccEmails: nextCc });
+    if (!res.success) {
+      toast.error(("error" in res && res.error) || "Could not update link CC preference");
+      return;
+    }
+    toast.success(
+      nextCc
+        ? "Email CC enabled for this family link."
+        : "Email CC disabled for this family link (individual emails only)."
+    );
+    onRefresh();
+  };
 
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -173,53 +282,237 @@ export default function MemberSettingsTab({
         </button>
       </div>
 
-      {/* Family / Guardian Account Switcher (Hidden for minors!) */}
-      {!sessionUser?.isMinor && familyLinks.length > 0 && (
-        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-xs space-y-3">
-          <h2 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
-            <Users className="w-4 h-4 text-emerald-600" />
-            Switch Linked Family / Minor Account
-          </h2>
-          <div className="flex flex-wrap gap-2">
-            {sessionUser?.id && (
-              <button
-                type="button"
-                onClick={() => onSwitchAccount(sessionUser.id!)}
-                className={`px-3.5 py-2 rounded-xl text-xs font-semibold border cursor-pointer ${
-                  activeUserId === sessionUser.id
-                    ? "bg-emerald-600 text-white border-emerald-600"
-                    : "border-slate-200 dark:border-slate-700"
-                }`}
-              >
-                My Account ({sessionUser.name})
-              </button>
-            )}
-            {familyLinks.map((f: any) => {
-              const m = f.memberId;
-              if (!m?._id) return null;
-              const canSwitch = m.isMinor || m.allowFamilySwitch;
-              if (!canSwitch) return null;
-              return (
-                <button
-                  key={m._id}
-                  type="button"
-                  onClick={() => onSwitchAccount(m._id)}
-                  className={`px-3.5 py-2 rounded-xl text-xs font-semibold border cursor-pointer ${
-                    activeUserId === m._id
-                      ? "bg-indigo-600 text-white border-indigo-600"
-                      : "border-slate-200 dark:border-slate-700"
-                  }`}
-                >
-                  {m.name} ({f.relationship || "Family"})
-                </button>
-              );
-            })}
+      {/* Family Account Linking (Mutual Approval From Both Accounts!) */}
+      {!sessionUser?.isMinor && (
+        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-xs space-y-5">
+          <div>
+            <h2 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
+              <Users className="w-4 h-4 text-emerald-600" />
+              Linked Family Accounts (Mutual Approval)
+            </h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Link family accounts by Account # so you can switch profiles and bundle monthly
+              deposits into one receipt without logging into multiple accounts. Both accounts must
+              approve the link.
+            </p>
           </div>
+
+          {/* Send New Family Link Request */}
+          <form onSubmit={handleSendFamilyRequest} className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
+            <div className="sm:col-span-5">
+              <input
+                type="text"
+                required
+                value={linkAccNo}
+                onChange={(e) => setLinkAccNo(e.target.value)}
+                placeholder="Family Member Account # (e.g. HB-104)"
+                className="w-full h-10 px-3.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
+              />
+            </div>
+            <div className="sm:col-span-4">
+              <select
+                value={linkRelation}
+                onChange={(e) => setLinkRelation(e.target.value)}
+                aria-label="Relationship"
+                className="w-full h-10 px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
+              >
+                {["Spouse", "Father", "Mother", "Son", "Daughter", "Brother", "Sister", "Guardian", "Relative"].map(
+                  (r) => (
+                    <option key={r} value={r}>
+                      {r}
+                    </option>
+                  )
+                )}
+              </select>
+            </div>
+            <div className="sm:col-span-3">
+              <button
+                type="submit"
+                disabled={sendingLinkReq}
+                className="w-full h-10 px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                {sendingLinkReq ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <UserPlus className="w-3.5 h-3.5" />
+                )}
+                Request Link
+              </button>
+            </div>
+          </form>
+
+          {/* Pending Incoming & Outgoing Requests */}
+          {((familyReqs?.incoming?.length || 0) > 0 || (familyReqs?.outgoing?.length || 0) > 0) && (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+              {(familyReqs?.incoming?.length || 0) > 0 && (
+                <div className="p-3.5 rounded-xl bg-indigo-50/60 dark:bg-indigo-500/10 border border-indigo-200 dark:border-indigo-500/30 space-y-2">
+                  <p className="font-bold text-indigo-900 dark:text-indigo-200">
+                    Incoming Requests ({familyReqs!.incoming.length})
+                  </p>
+                  {familyReqs!.incoming.map((r: any) => (
+                    <div
+                      key={r._id}
+                      className="flex items-center justify-between gap-2 p-2 rounded-lg bg-white dark:bg-slate-900 border border-indigo-200/70 dark:border-slate-800"
+                    >
+                      <div className="min-w-0">
+                        <p className="font-semibold truncate">{r.requesterId?.name}</p>
+                        <p className="text-slate-500">
+                          #{r.requesterId?.accountNumber} • {r.inverseRelationship}
+                        </p>
+                      </div>
+                      <div className="flex gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => handleRespondFamily(r._id, "APPROVE")}
+                          className="p-1.5 rounded-lg bg-emerald-600 text-white cursor-pointer"
+                          title="Approve"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleRespondFamily(r._id, "REJECT")}
+                          className="p-1.5 rounded-lg bg-rose-600 text-white cursor-pointer"
+                          title="Decline"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {(familyReqs?.outgoing?.length || 0) > 0 && (
+                <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-2">
+                  <p className="font-bold text-slate-700 dark:text-slate-300">
+                    Awaiting Their Approval ({familyReqs!.outgoing.length})
+                  </p>
+                  {familyReqs!.outgoing.map((r: any) => (
+                    <div
+                      key={r._id}
+                      className="flex items-center justify-between gap-2 p-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800"
+                    >
+                      <div className="min-w-0">
+                        <p className="font-semibold truncate">{r.targetId?.name}</p>
+                        <p className="text-slate-500">
+                          #{r.targetId?.accountNumber} • {r.relationship}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleCancelOutgoing(r._id)}
+                        className="text-rose-600 font-semibold hover:underline cursor-pointer shrink-0"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Master Family Email CC Setting */}
+          <label className="flex items-center justify-between gap-3 p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 cursor-pointer">
+            <div>
+              <p className="text-xs sm:text-sm font-semibold text-slate-800 dark:text-slate-100 flex items-center gap-1.5">
+                <Mail className="w-3.5 h-3.5 text-emerald-600" />
+                CC Linked Family Members on Cooperative Emails
+              </p>
+              <p className="text-[11px] text-slate-500 mt-0.5">
+                When enabled, deposits and cooperative notices CC your linked family members (you
+                can also toggle CC per relative below). Disable to receive all emails individually.
+              </p>
+            </div>
+            <input
+              type="checkbox"
+              checked={allowFamilyEmailCc}
+              onChange={(e) => handleToggleMasterFamilyCc(e.target.checked)}
+              className="rounded border-slate-300 text-emerald-600 shrink-0"
+            />
+          </label>
+
+          {/* Active Linked Accounts List */}
+          {familyLinks.length > 0 && (
+            <div className="space-y-2.5 pt-2 border-t border-slate-200 dark:border-slate-800">
+              <div className="flex flex-wrap gap-2">
+                {sessionUser?.id && (
+                  <button
+                    type="button"
+                    onClick={() => onSwitchAccount(sessionUser.id!)}
+                    className={`px-3.5 py-2 rounded-xl text-xs font-semibold border cursor-pointer ${
+                      activeUserId === sessionUser.id
+                        ? "bg-emerald-600 text-white border-emerald-600"
+                        : "border-slate-200 dark:border-slate-700"
+                    }`}
+                  >
+                    My Account ({sessionUser.name})
+                  </button>
+                )}
+                {familyLinks.map((f: any) => {
+                  const m = f.memberId;
+                  if (!m?._id) return null;
+                  const canSwitch = m.isMinor || m.allowFamilySwitch;
+                  const ccOn = f.ccEmails !== false;
+                  return (
+                    <div
+                      key={m._id}
+                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold border ${
+                        activeUserId === m._id
+                          ? "bg-indigo-600 text-white border-indigo-600"
+                          : "border-slate-200 dark:border-slate-700"
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        disabled={!canSwitch}
+                        onClick={() => canSwitch && onSwitchAccount(m._id)}
+                        className="cursor-pointer disabled:opacity-60"
+                      >
+                        {m.name} ({f.relationship || "Family"})
+                        {m.isMinor ? " • Minor" : ""}
+                      </button>
+                      {!m.isMinor && activeUserId === sessionUser?.id && (
+                        <button
+                          type="button"
+                          onClick={() => handleTogglePerLinkCc(m._id, !ccOn)}
+                          title={
+                            ccOn
+                              ? "Click to disable CC emails with this member"
+                              : "Click to enable CC emails with this member"
+                          }
+                          className={`px-1.5 py-0.5 rounded-md text-[10px] font-bold cursor-pointer ${
+                            ccOn && allowFamilyEmailCc
+                              ? "bg-emerald-500/20 text-emerald-700 dark:text-emerald-300"
+                              : "bg-slate-200/80 dark:bg-slate-800 text-slate-500"
+                          }`}
+                        >
+                          {ccOn && allowFamilyEmailCc ? "CC ON" : "CC OFF"}
+                        </button>
+                      )}
+                      {!m.isMinor && (
+                        <button
+                          type="button"
+                          onClick={() => handleUnlinkFamily(m._id)}
+                          title="Unlink account"
+                          className="p-0.5 rounded hover:bg-rose-500/20 text-rose-500 cursor-pointer"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </div>
       )}
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        {/* Profile Form */}
+        {/* Profile Form + Logged-In Change Email */}
+        <div className="space-y-6">
         <form
           onSubmit={handleSaveProfile}
           className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-xs space-y-4"
@@ -307,57 +600,72 @@ export default function MemberSettingsTab({
           </button>
         </form>
 
-        {/* Security / Change Password */}
-        <form
-          onSubmit={handleChangePassword}
-          className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-xs space-y-4"
-        >
-          <h2 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
-            <Lock className="w-4 h-4 text-emerald-600" />
-            Change Password
-          </h2>
-          <div>
-            <label className="block text-sm font-medium mb-1">Current Password</label>
-            <input
-              type="password"
-              required
-              value={currentPass}
-              onChange={(e) => setCurrentPass(e.target.value)}
-              className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
-            />
-          </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div>
-              <label className="block text-sm font-medium mb-1">New Password</label>
-              <input
-                type="password"
-                required
-                minLength={8}
-                value={newPass}
-                onChange={(e) => setNewPass(e.target.value)}
-                className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
-              />
-            </div>
-            <div>
-              <label className="block text-sm font-medium mb-1">Confirm Password</label>
-              <input
-                type="password"
-                required
-                value={confirmPass}
-                onChange={(e) => setConfirmPass(e.target.value)}
-                className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
-              />
-            </div>
-          </div>
-          <button
-            type="submit"
-            disabled={savingPass}
-            className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold cursor-pointer disabled:opacity-50"
+        {user?.email && activeUserId === sessionUser?.id && (
+          <ChangeEmailCard
+            currentEmail={user.email}
+            isMinor={Boolean(user?.isMinor)}
+            onUpdated={onRefresh}
+          />
+        )}
+        </div>
+
+        {/* Security / Change Password + Biometric Passkey */}
+        <div className="space-y-6">
+          <form
+            onSubmit={handleChangePassword}
+            className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-xs space-y-4"
           >
-            {savingPass ? <Loader2 className="w-4 h-4 animate-spin" /> : <Lock className="w-4 h-4" />}
-            Update Password
-          </button>
-        </form>
+            <h2 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
+              <Lock className="w-4 h-4 text-emerald-600" />
+              Change Password
+            </h2>
+            <div>
+              <label className="block text-sm font-medium mb-1">Current Password</label>
+              <input
+                type="password"
+                required
+                value={currentPass}
+                onChange={(e) => setCurrentPass(e.target.value)}
+                className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
+              />
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-sm font-medium mb-1">New Password</label>
+                <input
+                  type="password"
+                  required
+                  minLength={8}
+                  value={newPass}
+                  onChange={(e) => setNewPass(e.target.value)}
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-sm font-medium mb-1">Confirm Password</label>
+                <input
+                  type="password"
+                  required
+                  value={confirmPass}
+                  onChange={(e) => setConfirmPass(e.target.value)}
+                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
+                />
+              </div>
+            </div>
+            <button
+              type="submit"
+              disabled={savingPass}
+              className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold cursor-pointer disabled:opacity-50"
+            >
+              {savingPass ? <Loader2 className="w-4 h-4 animate-spin" /> : <Lock className="w-4 h-4" />}
+              Update Password
+            </button>
+          </form>
+
+          {activeUserId === sessionUser?.id && (
+            <PasskeyManagerCard isMinor={Boolean(sessionUser?.isMinor)} />
+          )}
+        </div>
 
         {/* Preferences, Appearance & PWA Install */}
         <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-xs space-y-5">

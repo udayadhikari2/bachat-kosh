@@ -35,7 +35,9 @@ export async function GET(req: NextRequest) {
 
     const [org, statsRes, healthRes, ledger, activeMemberCount, pendingDepositsCount, pendingLoansCount] =
       await Promise.all([
-        Organization.findById(orgObjId).select("name bankDetails config financials").lean(),
+        Organization.findById(orgObjId)
+          .select("name bankDetails config financials publishedAudit")
+          .lean(),
         getAdminDepositStats(organizationId, isAll ? "all" : effectiveMonth),
         getFinancialHealth(organizationId, effParsed.monthName, effParsed.year),
         getBankLedgerFast(organizationId, effectiveMonth),

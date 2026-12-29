@@ -1,11 +1,23 @@
 import mongoose, { Schema, Document } from "mongoose";
 
+export type NotificationCategory =
+  | "DEPOSIT"
+  | "LOAN"
+  | "REPORT"
+  | "REMINDER"
+  | "FAMILY"
+  | "SYSTEM"
+  | "ANNOUNCEMENT";
+
 export interface INotification extends Document {
   organizationId?: mongoose.Types.ObjectId;
   senderId: mongoose.Types.ObjectId;
   recipientId?: mongoose.Types.ObjectId;
   targetRole?: "ADMIN" | "USER" | "ALL";
   relatedId?: mongoose.Types.ObjectId;
+  category?: NotificationCategory;
+  dedupeKey?: string;
+  actionUrl?: string;
   title: string;
   message: string;
   isRead: boolean;
@@ -26,6 +38,13 @@ const NotificationSchema: Schema = new Schema(
       enum: ["ADMIN", "USER", "ALL"],
     },
     relatedId: { type: Schema.Types.ObjectId },
+    category: {
+      type: String,
+      enum: ["DEPOSIT", "LOAN", "REPORT", "REMINDER", "FAMILY", "SYSTEM", "ANNOUNCEMENT"],
+      default: "SYSTEM",
+    },
+    dedupeKey: { type: String },
+    actionUrl: { type: String },
     title: { type: String, required: true },
     message: { type: String, required: true },
     isRead: { type: Boolean, default: false },
@@ -44,6 +63,7 @@ NotificationSchema.index({ organizationId: 1, recipientId: 1, createdAt: -1 });
 NotificationSchema.index({ organizationId: 1, targetRole: 1, createdAt: -1 });
 NotificationSchema.index({ recipientId: 1, createdAt: -1 });
 NotificationSchema.index({ relatedId: 1 });
+NotificationSchema.index({ dedupeKey: 1 }, { sparse: true });
 
 export default (mongoose.models.Notification as mongoose.Model<INotification>) ||
   mongoose.model<INotification>("Notification", NotificationSchema);

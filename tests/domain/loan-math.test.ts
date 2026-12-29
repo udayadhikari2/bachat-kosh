@@ -268,4 +268,133 @@ describe("loan-math (verified-only, piecewise cumulative rates & backdated full 
     expect(resolveEffectiveRates(bsToAd(2082, 12, 20), hist, { interestRate: 12, penaltyRate: 20 }).interestRate).toBe(12);
     expect(resolveEffectiveRates(bsToAd(2083, 1, 1), hist, { interestRate: 12, penaltyRate: 20 }).interestRate).toBe(15);
   });
+
+  it("keeps loan duration & dueDate unchanged when only interest is paid (no renewal fee)", () => {
+    const activatedAt = new Date("2026-01-01T06:00:00Z");
+    const originalDueDate = new Date(activatedAt.getTime() + 180 * 86400 * 1000);
+    const interestPayDate = new Date(activatedAt.getTime() + 90 * 86400 * 1000);
+    const interestAt90d = Math.ceil((50000 * 12 * 90) / 36500);
+
+    // Dummy loan after member paid interest on day 90 without paying renewal fee
+    const dummyLoan = {
+      principalAmount: 50000,
+      balanceAmount: 50000,
+      interestRate: 12,
+      penaltyRate: 20,
+      serviceChargeAmount: 250,
+      renewalCount: 0,
+      status: "ACTIVE",
+      activatedAt,
+      dueDate: originalDueDate,
+      payments: [
+        { date: interestPayDate, amount: 250, type: "SERVICE_CHARGE" as const, verified: true },
+        { date: interestPayDate, amount: interestAt90d, type: "INTEREST" as const, verified: true },
+      ],
+      renewalHistory: [],
+    };
+
+    // Evaluated on Day 120 (still within original 180-day duration)
+    const day120 = new Date(activatedAt.getTime() + 120 * 86400 * 1000);
+    const stats120 = calculateLoanStats(dummyLoan, day120);
+    expect(stats120.termTotalDays).toBe(180);
+    expect(stats120.termElapsedDays).toBe(120);
+    expect(stats120.daysRemaining).toBe(60);
+    expect(stats120.renewalCount).toBe(0);
+    expect(stats120.hasInterestPaidWithoutRenewal).toBe(true);
+    expect(stats120.activeDueDate).toBe(originalDueDate.toISOString());
+    expect(stats120.originalDueDate).toBe(originalDueDate.toISOString());
+    expect(stats120.isOverdue).toBe(false);
+
+    // Evaluated on Day 200 (20 days past original dueDate — becomes OVERDUE and accrues penalty!)
+    const day200 = new Date(activatedAt.getTime() + 200 * 86400 * 1000);
+    const stats200 = calculateLoanStats(dummyLoan, day200);
+    expect(stats200.termTotalDays).toBe(180);
+    expect(stats200.daysRemaining).toBe(-20);
+    expect(stats200.isOverdue).toBe(true);
+    expect(stats200.exceedDays).toBe(20);
+    expect(stats200.unpaidPenaltyInterest).toBe(Math.ceil((50000 * 20 * 20) / 36500));
+  });
+
+  it("extends loan duration & clears overdue ONLY after renewal fee + interest are paid", () => {
+    const activatedAt = new Date("2026-01-01T06:00:00Z");
+    const originalDueDate = new Date(activatedAt.getTime() + 180 * 86400 * 1000);
+    const renewDate = originalDueDate;
+    const extendedDueDate = new Date(renewDate.getTime() + 180 * 86400 * 1000);
+    const baseInterest180d = Math.ceil((50000 * 12 * 180) / 36500);
+    const renewalFee = Math.ceil((50000 * 0.5) / 100); // Rs. 250
+
+    const renewedDummyLoan = {
+      principalAmount: 50000,
+      balanceAmount: 50000,
+      interestRate: 12,
+      penaltyRate: 20,
+      serviceChargeAmount: 250,
+      renewalAmount: renewalFee,
+      renewalCount: 1,
+      status: "ACTIVE",
+      activatedAt,
+      dueDate: extendedDueDate,
+      payments: [
+        { date: renewDate, amount: 250, type: "SERVICE_CHARGE" as const, verified: true },
+        { date: renewDate, amount: renewalFee, type: "RENEWAL" as const, verified: true },
+        { date: renewDate, amount: baseInterest180d, type: "INTEREST" as const, verified: true },
+      ],
+      renewalHistory: [
+        {
+          date: renewDate,
+          renewalAmount: renewalFee,
+          extensionDays: 180,
+          prevDueDate: originalDueDate,
+          newDueDate: extendedDueDate,
+        },
+      ],
+    };
+
+    const day200 = new Date(activatedAt.getTime() + 200 * 86400 * 1000);
+    const stats200 = calculateLoanStats(renewedDummyLoan, day200);
+    expect(stats200.renewalCount).toBe(1);
+    expect(stats200.daysSinceActivation).toBe(200);
+    expect(stats200.daysSinceLastRenewal).toBe(20);
+    expect(stats200.daysInCurrentCycle).toBe(20);
+    expect(stats200.hasInterestPaidWithoutRenewal).toBe(false);
+    expect(stats200.isOverdue).toBe(false);
+    expect(stats200.daysRemaining).toBe(160);
+    expect(stats200.exceedDays).toBe(0);
+    expect(stats200.unpaidPenaltyInterest).toBe(0);
+    expect(stats200.activeDueDate).toBe(extendedDueDate.toISOString());
+    expect(stats200.originalDueDate).toBe(originalDueDate.toISOString());
+  });
+
+  it("never flags a loan OVERDUE on its actual due date (strict NPT calendar-day grace until 23:59 NPT)", () => {
+    // Loan activated Baisakh 1, 2083 at 09:00 NPT (03:15 UTC)
+    const activatedAt = new Date(bsToAd(2083, 1, 1).getTime() + 9 * 3600 * 1000);
+    const dueDate = new Date(activatedAt.getTime() + 180 * 86400 * 1000);
+
+    const loan = {
+      principalAmount: 100000,
+      balanceAmount: 100000,
+      interestRate: 12,
+      penaltyRate: 20,
+      serviceChargeAmount: 500,
+      status: "ACTIVE",
+      activatedAt,
+      dueDate,
+      payments: [{ date: activatedAt, amount: 500, type: "SERVICE_CHARGE" as const, verified: true }],
+    };
+
+    // Checked at 22:00 NPT on the exact due date (13 hours after dueDate timestamp, still same NPT calendar day!)
+    const sameDueDateEvening = new Date(dueDate.getTime() + 13 * 3600 * 1000);
+    const statsOnDueDay = calculateLoanStats(loan, sameDueDateEvening);
+    expect(statsOnDueDay.daysRemaining).toBe(0);
+    expect(statsOnDueDay.exceedDays).toBe(0);
+    expect(statsOnDueDay.isOverdue).toBe(false);
+
+    // Checked at 00:05 NPT the VERY NEXT morning (strictly 1 NPT calendar day past dueDate)
+    const nextMorningNpt = new Date(dueDate.getTime() + 15 * 3600 * 1000 + 5 * 60 * 1000);
+    const statsNextDay = calculateLoanStats(loan, nextMorningNpt);
+    expect(statsNextDay.daysRemaining).toBe(-1);
+    expect(statsNextDay.exceedDays).toBe(1);
+    expect(statsNextDay.isOverdue).toBe(true);
+    expect(statsNextDay.unpaidPenaltyInterest).toBe(Math.ceil((100000 * 20 * 1) / 36500));
+  });
 });

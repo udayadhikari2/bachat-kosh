@@ -44,6 +44,8 @@ export interface LoanPaymentLike {
   amount: number;
   type: LoanPaymentType;
   proof?: string;
+  remarks?: string;
+  intendedAction?: "INTEREST_ONLY" | "RENEWAL" | "PARTIAL" | "FULL_SETTLEMENT";
   verified?: boolean;
 }
 
@@ -88,11 +90,21 @@ export interface LoanLike {
 export interface LoanStats {
   totalDays: number;
   daysSinceLastEvent: number;
+  daysSinceActivation: number;
+  daysSinceLastRenewal: number | null;
+  lastRenewalDate: string | null;
+  /** Exact days since the latest renewal (if renewed), otherwise exact days since original activation */
+  daysInCurrentCycle: number;
   baseDays: number;
   exceedDays: number;
   termTotalDays: number;
   termElapsedDays: number;
   termProgressPercent: number;
+  daysRemaining: number;
+  originalDueDate: string | null;
+  activeDueDate: string | null;
+  renewalCount: number;
+  hasInterestPaidWithoutRenewal: boolean;
   principalPaidPercent: number;
   baseInterest: number;
   exceedInterest: number;
@@ -329,11 +341,20 @@ export function calculateLoanStats(
     return {
       totalDays: 0,
       daysSinceLastEvent: 0,
+      daysSinceActivation: 0,
+      daysSinceLastRenewal: null,
+      lastRenewalDate: null,
+      daysInCurrentCycle: 0,
       baseDays: 0,
       exceedDays: 0,
       termTotalDays: defaultPeriod,
       termElapsedDays: 0,
       termProgressPercent: 0,
+      daysRemaining: defaultPeriod,
+      originalDueDate: loan.dueDate ? new Date(loan.dueDate).toISOString() : null,
+      activeDueDate: loan.dueDate ? new Date(loan.dueDate).toISOString() : null,
+      renewalCount: loan.renewalCount || 0,
+      hasInterestPaidWithoutRenewal: false,
       principalPaidPercent,
       baseInterest: 0,
       exceedInterest: 0,
@@ -369,11 +390,20 @@ export function calculateLoanStats(
     return {
       totalDays: 0,
       daysSinceLastEvent: 0,
+      daysSinceActivation: 0,
+      daysSinceLastRenewal: null,
+      lastRenewalDate: null,
+      daysInCurrentCycle: 0,
       baseDays: 0,
       exceedDays: 0,
       termTotalDays: defaultPeriod,
       termElapsedDays: 0,
       termProgressPercent: 0,
+      daysRemaining: defaultPeriod,
+      originalDueDate: loan.dueDate ? new Date(loan.dueDate).toISOString() : null,
+      activeDueDate: loan.dueDate ? new Date(loan.dueDate).toISOString() : null,
+      renewalCount: loan.renewalCount || 0,
+      hasInterestPaidWithoutRenewal: false,
       principalPaidPercent: 0,
       baseInterest: 0,
       exceedInterest: 0,
@@ -448,11 +478,12 @@ export function calculateLoanStats(
       ? new Date(filteredRenewals[0].prevDueDate)
       : null;
 
-  let currentDeadline =
-    loan.dueDate && (loan.renewalCount || 0) === 0
+  const initialDueDate =
+    loan.dueDate && (loan.renewalCount || 0) === 0 && filteredRenewals.length === 0
       ? new Date(loan.dueDate)
       : firstRenewalPrevDue ||
         new Date(activatedDate.getTime() + defaultPeriod * 24 * 60 * 60 * 1000);
+  let currentDeadline = initialDueDate;
 
   // Starting rates on activatedDate (handles late-entry backdated revisions automatically!)
   const startRates = resolveEffectiveRates(activatedDate, applicableRates, fallbackRates);
@@ -620,21 +651,51 @@ export function calculateLoanStats(
   const termTotalDays = Math.max(1, getNepaliCalendarDays(activatedDate, activeDueDate));
   const termElapsedDays = Math.max(0, getNepaliCalendarDays(activatedDate, finalEndDate));
   const termProgressPercent = Math.min(100, Math.round((termElapsedDays / termTotalDays) * 100));
+  const daysRemaining = isCompletedByCalcDate
+    ? 0
+    : getNepaliCalendarDays(finalEndDate, activeDueDate);
+  const effectiveRenewalCount = Math.max(loan.renewalCount || 0, filteredRenewals.length);
+  const latestRenewalEntry =
+    filteredRenewals.length > 0
+      ? filteredRenewals.reduce((latest, r) =>
+          new Date(r.date).getTime() > new Date(latest.date).getTime() ? r : latest
+        )
+      : null;
+  const lastRenewalDate = latestRenewalEntry ? new Date(latestRenewalEntry.date) : null;
+  const daysSinceActivation = termElapsedDays;
+  const daysSinceLastRenewal = lastRenewalDate
+    ? Math.max(0, getNepaliCalendarDays(lastRenewalDate, finalEndDate))
+    : null;
+  const daysInCurrentCycle =
+    daysSinceLastRenewal !== null ? daysSinceLastRenewal : daysSinceActivation;
+  const hasInterestPaidWithoutRenewal =
+    !isCompletedByCalcDate && interestPaid > 0 && effectiveRenewalCount === 0;
+  // Strict Nepal calendar-day overdue rule: borrower has the full due date (until 23:59:59 NPT)
+  // before a loan is marked OVERDUE.
   const isOverdue =
     !isCompletedByCalcDate &&
     loan.status !== "COMPLETED" &&
     loan.status !== "DELETED" &&
     finalPrincipalOutstanding > 0 &&
-    finalEndDate.getTime() > activeDueDate.getTime();
+    getNepaliCalendarDays(activeDueDate, finalEndDate) > 0;
 
   return {
     totalDays: baseDaysTotal + exceedDaysTotal,
     daysSinceLastEvent,
+    daysSinceActivation,
+    daysSinceLastRenewal,
+    lastRenewalDate: lastRenewalDate ? lastRenewalDate.toISOString() : null,
+    daysInCurrentCycle,
     baseDays: baseDaysTotal,
     exceedDays: exceedDaysTotal,
     termTotalDays,
     termElapsedDays,
     termProgressPercent,
+    daysRemaining,
+    originalDueDate: initialDueDate.toISOString(),
+    activeDueDate: activeDueDate.toISOString(),
+    renewalCount: effectiveRenewalCount,
+    hasInterestPaidWithoutRenewal,
     principalPaidPercent: isCompletedByCalcDate ? 100 : principalPaidPercent,
     baseInterest,
     exceedInterest,

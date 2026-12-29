@@ -20,6 +20,7 @@ import {
 } from "@/lib/auth/guards";
 import {
   adToBs,
+  compareNepaliMonths,
   escapeRegex,
   getNepaliMonthEndAd,
   getNepaliMonthStartAd,
@@ -33,10 +34,17 @@ import {
   type DepositType,
 } from "@/lib/domain/deposit-math";
 import { reconcileFromMonth } from "@/lib/services/ledger-service";
+import { sendEmailToMember, sendEmailToOrgAdmins } from "@/lib/email/email-service";
+import {
+  buildDepositReceiptEmail,
+  formatMoney,
+  getPortalBaseUrl,
+  renderDynamicEmail,
+} from "@/lib/email/templates";
 import { uploadDataUriToCloudinary } from "@/lib/services/storage";
 
 const USER_PUBLIC_FIELDS =
-  "name email profileImage nickname accountNumber phoneNumber committeeRole isActive role advanceBalance dateOfBirth gender address";
+  "name email profileImage nickname accountNumber phoneNumber committeeRole isActive role advanceBalance joinedMonth entryNavPaid dateOfBirth gender address";
 
 function sanitizeDepositForList(dep: Record<string, unknown>) {
   const proof = typeof dep.proof === "string" ? dep.proof : "";
@@ -72,7 +80,7 @@ export async function getDeposits(params: {
     await connectDB();
 
     const page = Math.max(1, params.page || 1);
-    const limit = Math.min(1000, Math.max(1, params.limit || 10));
+    const limit = Math.min(1000, Math.max(1, params.limit || 30));
     const { search, fromDate, toDate, status, month, depositTypes } = params;
     const orgObjId = new mongoose.Types.ObjectId(orgId);
 
@@ -131,7 +139,20 @@ export async function getDeposits(params: {
       const now = new Date();
 
       const virtualDeposits = activeUsers
-        .filter((u) => !depositedUserIds.has(u._id.toString()))
+        .filter((u) => {
+          if (depositedUserIds.has(u._id.toString())) return false;
+          // Do not flag NAV-enrolled members as unpaid for months prior to their joinedMonth
+          if (u.joinedMonth) {
+            const parsedJoined = parseNepaliMonth(u.joinedMonth);
+            if (
+              parsedJoined.valid &&
+              compareNepaliMonths(normalizedMonth, parsedJoined.normalized) < 0
+            ) {
+              return false;
+            }
+          }
+          return true;
+        })
         .map((user) => {
           const existingRejected = rejectedByUserId.get(user._id.toString());
           if (existingRejected) return existingRejected;
@@ -362,6 +383,10 @@ export async function createDeposit(data: {
   organizationId: string;
   amount: number;
   creditUsed?: number;
+  /** Optional Admin override for explicit fine (e.g., from Batch Monthly Collection) */
+  fineApplied?: number;
+  /** Optional Admin override for explicit advance top-up (e.g., from Batch Monthly Collection) */
+  advancedPayment?: number;
   month: string;
   depositDate?: Date | string;
   proof?: string;
@@ -433,7 +458,7 @@ export async function createDeposit(data: {
       }
     }
 
-    const breakdown = calculateDepositBreakdown({
+    const computedBreakdown = calculateDepositBreakdown({
       depositType: requestedType,
       targetMonth: parsedMonth.normalized,
       depositDate: payDate,
@@ -444,6 +469,35 @@ export async function createDeposit(data: {
       availableCredit: targetUser.advanceBalance || 0,
       alreadyPaidForMonth: hasExistingMonthly,
     });
+
+    // When Admin explicitly passes fineApplied or advancedPayment in Batch Collect for a MONTHLY deposit,
+    // honor the explicit breakdown cleanly while maintaining strict bank-cash & advance-wallet invariants.
+    const hasExplicitAdminSplit =
+      isAdminActor &&
+      requestedType === "MONTHLY" &&
+      !hasExistingMonthly &&
+      (data.fineApplied !== undefined || data.advancedPayment !== undefined);
+
+    const breakdown = hasExplicitAdminSplit
+      ? (() => {
+          const monthlyBase = org.config?.monthlyDepositAmount || 1000;
+          const explicitFine = Math.max(0, Number(data.fineApplied) || 0);
+          const explicitAdv = Math.max(0, Number(data.advancedPayment) || 0);
+          const validCredit = Math.min(
+            requestedCredit,
+            Math.max(0, targetUser.advanceBalance || 0),
+            monthlyBase + explicitFine
+          );
+          return {
+            ...computedBreakdown,
+            effectiveType: "MONTHLY" as DepositType,
+            principalAmount: monthlyBase,
+            fineApplied: explicitFine,
+            advancedPayment: explicitAdv,
+            creditUsed: validCredit,
+          };
+        })()
+      : computedBreakdown;
 
     const autoDupNote = hasExistingMonthly
       ? `[Auto-converted to Advance Credit: Monthly deposit for ${parsedMonth.normalized} already exists]`
@@ -554,6 +608,70 @@ export async function createDeposit(data: {
       await reconcileFromMonth(organizationId, parsedMonth.normalized).catch(console.error);
     }
 
+    // Non-blocking Google SMTP emails (never blocks or rolls back ledger!)
+    if (finalStatus === "PENDING") {
+      sendEmailToOrgAdmins({
+        organizationId,
+        category: "DEPOSIT",
+        settingGate: "adminPendingAlerts",
+        build: ({ ctx, adminName }) => {
+          const rendered = renderDynamicEmail({
+            orgName: ctx.orgName,
+            templateConfig: ctx.templateConfig,
+            recipientName: adminName,
+            badgeText: "Pending Verification",
+            badgeTone: "amber",
+            headline: `New Deposit Submitted — ${targetUser.name}`,
+            introText: `${targetUser.name} (#${targetUser.accountNumber}) uploaded a deposit receipt for ${parsedMonth.normalized} awaiting your verification.`,
+            rows: [
+              { label: "Member", value: `${targetUser.name} (#${targetUser.accountNumber})` },
+              { label: "Month (BS)", value: parsedMonth.normalized },
+              { label: "Cash Submitted", value: formatMoney(cashAmount), highlight: true },
+              ...(breakdown.creditUsed > 0
+                ? [{ label: "Wallet Credit Used", value: formatMoney(breakdown.creditUsed) }]
+                : []),
+            ],
+            ctaLabel: "Review Pending Deposits",
+            ctaUrl: `${getPortalBaseUrl()}/dashboard/deposits`,
+          });
+          return {
+            subject: `Pending Deposit Verification: ${targetUser.name} (${parsedMonth.normalized})`,
+            ...rendered,
+          };
+        },
+      }).catch(() => {});
+    } else {
+      User.findById(targetUser._id)
+        .select("advanceBalance")
+        .lean()
+        .then((freshUser) =>
+          sendEmailToMember({
+            organizationId,
+            userId: targetUser._id.toString(),
+            category: "DEPOSIT",
+            settingGate: "depositNotifications",
+            allowFamilyCc: true,
+            build: ({ ctx, minorBanner }) =>
+              buildDepositReceiptEmail({
+                orgName: ctx.orgName,
+                templateConfig: ctx.templateConfig,
+                memberName: targetUser.name,
+                accountNumber: targetUser.accountNumber || "",
+                month: parsedMonth.normalized,
+                baseAmount: breakdown.principalAmount,
+                fineApplied: breakdown.fineApplied,
+                advanceAdded: breakdown.advancedPayment,
+                advanceUsed: breakdown.creditUsed,
+                totalCashPaid:
+                  breakdown.principalAmount + breakdown.fineApplied + breakdown.advancedPayment,
+                newAdvanceBalance: Number(freshUser?.advanceBalance || 0),
+                minorBanner,
+              }),
+          })
+        )
+        .catch(() => {});
+    }
+
     revalidatePath("/dashboard/deposits");
     revalidatePath("/dashboard");
     return {
@@ -572,6 +690,8 @@ export async function createMultipleDeposits(
     organizationId: string;
     amount: number;
     creditUsed?: number;
+    fineApplied?: number;
+    advancedPayment?: number;
     month: string;
     depositDate?: Date | string;
     proof?: string;
@@ -645,6 +765,15 @@ export async function processDeposits(
     );
 
     const affectedMonths = new Set<string>();
+    const emailQueue: Array<{
+      userId: string;
+      month: string;
+      baseAmount: number;
+      fineApplied: number;
+      advanceAdded: number;
+      advanceUsed: number;
+      autoConverted: boolean;
+    }> = [];
 
     await withTransaction(async (session) => {
       // Process atomically per document to guarantee zero double-credit under concurrent clicks!
@@ -748,6 +877,15 @@ export async function processDeposits(
         }
 
         affectedMonths.add(effectiveDep.month);
+        emailQueue.push({
+          userId: effectiveDep.userId.toString(),
+          month: effectiveDep.month,
+          baseAmount: Number(effectiveDep.amount || 0),
+          fineApplied: Number(effectiveDep.fineApplied || 0),
+          advanceAdded: Number(effectiveDep.advancedPayment || 0),
+          advanceUsed: Number(effectiveDep.creditUsed || 0),
+          autoConverted: autoConvertedOnApprove,
+        });
 
         await Notification.create(
           [
@@ -781,6 +919,71 @@ export async function processDeposits(
 
     for (const m of affectedMonths) {
       await reconcileFromMonth(organizationId, m).catch(console.error);
+    }
+
+    // Non-blocking SMTP receipts / rejection notices for all processed deposits
+    if (emailQueue.length > 0) {
+      Promise.all(
+        emailQueue.map(async (item) => {
+          const u = (await User.findById(item.userId)
+            .select("name accountNumber advanceBalance")
+            .lean()) as { name: string; accountNumber?: string; advanceBalance?: number } | null;
+          if (!u) return;
+
+          if (action === "APPROVED") {
+            await sendEmailToMember({
+              organizationId,
+              userId: item.userId,
+              category: "DEPOSIT",
+              settingGate: "depositNotifications",
+              allowFamilyCc: true,
+              build: ({ ctx, minorBanner }) =>
+                buildDepositReceiptEmail({
+                  orgName: ctx.orgName,
+                  templateConfig: ctx.templateConfig,
+                  memberName: u.name,
+                  accountNumber: u.accountNumber || "",
+                  month: item.month,
+                  baseAmount: item.baseAmount,
+                  fineApplied: item.fineApplied,
+                  advanceAdded: item.advanceAdded,
+                  advanceUsed: item.advanceUsed,
+                  totalCashPaid: item.baseAmount + item.fineApplied + item.advanceAdded,
+                  newAdvanceBalance: Number(u.advanceBalance || 0),
+                  minorBanner,
+                }),
+            });
+          } else {
+            await sendEmailToMember({
+              organizationId,
+              userId: item.userId,
+              category: "DEPOSIT",
+              settingGate: "depositNotifications",
+              allowFamilyCc: true,
+              build: ({ ctx, recipientName, minorBanner }) => {
+                const rendered = renderDynamicEmail({
+                  orgName: ctx.orgName,
+                  templateConfig: ctx.templateConfig,
+                  recipientName,
+                  minorBanner,
+                  badgeText: "Deposit Rejected",
+                  badgeTone: "rose",
+                  headline: `Deposit Rejected — ${item.month}`,
+                  introText: `Your deposit submission for ${item.month} could not be approved.${
+                    rejectionReason ? ` Reason: ${rejectionReason}` : ""
+                  } Please review and re-upload your payment receipt if needed.`,
+                  ctaLabel: "Open Deposits Portal",
+                  ctaUrl: `${getPortalBaseUrl()}/dashboard?tab=deposit`,
+                });
+                return {
+                  subject: `Deposit Rejected — ${item.month} (${ctx.orgName})`,
+                  ...rendered,
+                };
+              },
+            });
+          }
+        })
+      ).catch(() => {});
     }
 
     revalidatePath("/dashboard/deposits");
@@ -1122,8 +1325,10 @@ export async function getAdminDepositStats(organizationId: string, targetMonth?:
       includeInitialExpenses: boolean
     ) => {
       const totalApprovedAmount = b.totalApprovedAmount + (financials.initialMonthlyCollection || 0);
+      const depositFinePaid = b.totalDelayedFinePaid;
+      const loanPenaltyPaid = ln.penalty || 0;
       const totalDelayedFinePaid =
-        b.totalDelayedFinePaid + (ln.penalty || 0) + (financials.initialDelayedFine || 0);
+        depositFinePaid + loanPenaltyPaid + (financials.initialDelayedFine || 0);
       const totalServiceChargePaid =
         b.totalServiceChargePaid +
         (ln.service || 0) +
@@ -1150,6 +1355,8 @@ export async function getAdminDepositStats(organizationId: string, targetMonth?:
 
       return {
         totalApprovedAmount,
+        depositFinePaid,
+        loanPenaltyPaid,
         totalDelayedFinePaid,
         totalServiceChargePaid,
         totalLoanInterestPaid,
@@ -1169,6 +1376,8 @@ export async function getAdminDepositStats(organizationId: string, targetMonth?:
       totalApprovedAmount:
         (baseAgg.totalApprovedAmount || 0) +
         (mergeVault ? financials.initialMonthlyCollection || 0 : 0),
+      depositFinePaid: baseAgg.totalDelayedFinePaid || 0,
+      loanPenaltyPaid: loanAgg.penalty || 0,
       totalDelayedFinePaid:
         (baseAgg.totalDelayedFinePaid || 0) +
         (loanAgg.penalty || 0) +

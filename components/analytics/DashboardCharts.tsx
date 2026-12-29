@@ -323,3 +323,73 @@ export function MemberSavingsChart({
     </div>
   );
 }
+
+export function MemberPortfolioChart({
+  totalSavings,
+  advanceBalance,
+  shareNav,
+  activeLoanOutstanding,
+}: {
+  totalSavings: number;
+  advanceBalance: number;
+  shareNav: number;
+  activeLoanOutstanding: number;
+}) {
+  const slices = [
+    { name: "My Savings", value: Math.max(0, Math.round(totalSavings)), color: "#059669" },
+    { name: "Advance Wallet", value: Math.max(0, Math.round(advanceBalance)), color: "#6366f1" },
+    { name: "Share NAV", value: Math.max(0, Math.round(shareNav)), color: "#2563eb" },
+    { name: "Active Loan", value: Math.max(0, Math.round(activeLoanOutstanding)), color: "#f59e0b" },
+  ].filter((s) => s.value > 0);
+
+  if (slices.length === 0) return null;
+
+  return (
+    <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 shadow-xs">
+      <h3 className="text-sm font-bold text-slate-900 dark:text-white mb-1 flex items-center gap-2">
+        <PieIcon className="w-4 h-4 text-indigo-600" />
+        My Financial Snapshot
+      </h3>
+      <p className="text-xs text-slate-500 mb-3">Savings, advance credit, share NAV &amp; active loan</p>
+
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 items-center">
+        <div className="h-44 w-full">
+          <ResponsiveContainer width="100%" height="100%">
+            <PieChart>
+              <Pie
+                data={slices}
+                dataKey="value"
+                nameKey="name"
+                innerRadius={44}
+                outerRadius={70}
+                paddingAngle={3}
+              >
+                {slices.map((s) => (
+                  <Cell key={s.name} fill={s.color} />
+                ))}
+              </Pie>
+              <Tooltip formatter={(value: unknown) => formatRs(Number(value))} />
+            </PieChart>
+          </ResponsiveContainer>
+        </div>
+
+        <div className="space-y-2 text-xs">
+          {slices.map((s) => (
+            <div key={s.name} className="flex items-center justify-between gap-2">
+              <span className="flex items-center gap-2 text-slate-600 dark:text-slate-300 truncate">
+                <span
+                  className="w-2.5 h-2.5 rounded-full shrink-0"
+                  style={{ backgroundColor: s.color }}
+                />
+                <span className="truncate">{s.name}</span>
+              </span>
+              <span className="font-bold tabular-nums text-slate-900 dark:text-white shrink-0">
+                {formatRs(s.value)}
+              </span>
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}

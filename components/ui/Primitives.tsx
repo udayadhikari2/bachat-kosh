@@ -3,9 +3,20 @@
 import { ReactNode } from "react";
 import { Inbox } from "lucide-react";
 
-export function formatRs(amount: number | null | undefined): string {
-  const n = Number(amount) || 0;
-  return `Rs. ${Math.round(n).toLocaleString("en-IN")}`;
+export function formatRs(
+  amount: number | null | undefined,
+  options?: { alwaysDecimals?: boolean; decimals?: number }
+): string {
+  const raw = Number(amount);
+  const rounded = Number.isFinite(raw) ? Math.round((raw + Number.EPSILON) * 100) / 100 : 0;
+  const n = Object.is(rounded, -0) ? 0 : rounded;
+  const maxDecimals = options?.decimals ?? 2;
+  const hasFraction = Math.abs(n % 1) > 0.0001;
+  const minDecimals = options?.alwaysDecimals ? maxDecimals : hasFraction ? 2 : 0;
+  return `Rs. ${n.toLocaleString("en-IN", {
+    minimumFractionDigits: minDecimals,
+    maximumFractionDigits: maxDecimals,
+  })}`;
 }
 
 export function StatCard({
@@ -44,20 +55,22 @@ export function StatCard({
           : ""
       }`}
     >
-      <div className="flex items-start justify-between gap-3">
-        <div className="min-w-0">
-          <p className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+      <div className="flex items-start justify-between gap-2.5">
+        <div className="min-w-0 flex-1">
+          <p className="text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
             {label}
           </p>
-          <p className="mt-2 text-2xl font-bold text-slate-900 dark:text-white tabular-nums truncate">
+          <p className="mt-1.5 text-lg sm:text-xl font-extrabold text-slate-900 dark:text-white tabular-nums leading-snug break-words">
             {value}
           </p>
           {subtext && (
-            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 truncate">{subtext}</p>
+            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400 leading-snug">
+              {subtext}
+            </p>
           )}
         </div>
         {icon && (
-          <div className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${toneIconClasses[tone]}`}>
+          <div className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${toneIconClasses[tone]}`}>
             {icon}
           </div>
         )}

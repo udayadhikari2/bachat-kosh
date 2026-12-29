@@ -1,8 +1,14 @@
 import { describe, it, expect } from "vitest";
 import {
+  adPartsToNptDate,
   adToBs,
   bsToAd,
+  formatAdDate,
+  formatBsOnlyDate,
+  formatNepaliDate,
+  getAdMonthBsSpan,
   getDaysInMonth,
+  getNepaliMonthAdSpan,
   getNepaliMonthStartAd,
   getNepaliMonthEndAd,
   getNepaliCalendarDays,
@@ -13,6 +19,7 @@ import {
   getNepaliMonthRange,
   calculateAgeYears,
   getUnpaidNepaliMonths,
+  isInLastDaysOfBsMonth,
 } from "@/lib/domain/nepali-date";
 
 describe("nepali-date (strict NPT UTC+05:45 & Official Nepal Panchanga)", () => {
@@ -147,7 +154,7 @@ describe("nepali-date (strict NPT UTC+05:45 & Official Nepal Panchanga)", () => 
     ]);
   });
 
-  it("computes unpaid months accurately", () => {
+  it("computes unpaid months accurately and supports excluding baseline opening month + last-5-days window", () => {
     const unpaid = getUnpaidNepaliMonths(
       "Poush",
       2082,
@@ -155,11 +162,65 @@ describe("nepali-date (strict NPT UTC+05:45 & Official Nepal Panchanga)", () => 
       "Chaitra 2082"
     );
     expect(unpaid).toEqual(["Magh 2082", "Chaitra 2082"]);
+
+    // When Poush 2082 is the opening balance snapshot month, Magh 2082 is the first regular deposit month
+    const unpaidExclBaseline = getUnpaidNepaliMonths(
+      "Poush",
+      2082,
+      ["Magh 2082", "Falgun 2082"],
+      "Chaitra 2082",
+      undefined,
+      { excludeBaselineMonth: true }
+    );
+    expect(unpaidExclBaseline).toEqual(["Chaitra 2082"]);
+
+    // Poush 2083 has 30 days -> last 5 days are days 26..30 only
+    expect(isInLastDaysOfBsMonth({ year: 2083, month: 9, day: 15 }, 5).inWindow).toBe(false);
+    expect(isInLastDaysOfBsMonth({ year: 2083, month: 9, day: 25 }, 5).inWindow).toBe(false);
+    expect(isInLastDaysOfBsMonth({ year: 2083, month: 9, day: 26 }, 5).inWindow).toBe(true);
+    expect(isInLastDaysOfBsMonth({ year: 2083, month: 9, day: 30 }, 5)).toEqual({
+      inWindow: true,
+      daysLeftInMonth: 0,
+      totalDaysInMonth: 30,
+    });
   });
 
   it("calculates exact age accounting for month and day", () => {
     const asOf = new Date("2026-06-15T12:00:00Z");
     expect(calculateAgeYears(new Date("2010-06-14T00:00:00Z"), asOf)).toBe(16);
     expect(calculateAgeYears(new Date("2010-06-16T00:00:00Z"), asOf)).toBe(15);
+  });
+
+  it("formats dual BS + AD dates accurately in NPT and round-trips AD picker dates across 2081-2084 BS", () => {
+    const dec29 = adPartsToNptDate(2026, 12, 29);
+    expect(formatAdDate(dec29, "iso")).toBe("2026-12-29");
+    expect(formatAdDate(dec29, "short")).toBe("Dec 29, 2026");
+    expect(formatBsOnlyDate(dec29)).toBe("Poush 14, 2083");
+    expect(formatNepaliDate(dec29)).toBe("Poush 14, 2083 (Dec 29, 2026)");
+    expect(formatNepaliDate(dec29, { includeAd: false })).toBe("Poush 14, 2083");
+
+    // Month spans align seamlessly between BS and AD
+    expect(getNepaliMonthAdSpan(2083, 9)).toBe("Dec 16, 2026 – Jan 14, 2027");
+    expect(getAdMonthBsSpan(2026, 12)).toBe("Mangsir – Poush 2083 BS");
+
+    // Round-trip every single day of 2081 (366d) and 2084 (365d) BS as well
+    for (const [year, expectedDays] of [
+      [2081, 366],
+      [2084, 365],
+    ] as const) {
+      let count = 0;
+      for (let m = 1; m <= 12; m++) {
+        const dim = getDaysInMonth(year, m);
+        for (let d = 1; d <= dim; d++) {
+          const ad = bsToAd(year, m, d);
+          const bs = adToBs(ad);
+          expect(bs.year).toBe(year);
+          expect(bs.month).toBe(m);
+          expect(bs.day).toBe(d);
+          count++;
+        }
+      }
+      expect(count).toBe(expectedDays);
+    }
   });
 });

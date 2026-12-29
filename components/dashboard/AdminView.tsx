@@ -13,12 +13,17 @@ import {
   RefreshCw,
   ArrowRight,
   Scale,
+  Calculator,
 } from "lucide-react";
 import PageHeader from "./PageHeader";
 import { SyncAllButton } from "./SyncAllModal";
 import { NepaliMonthPicker } from "@/components/ui/NepaliMonthPicker";
 import { StatCard, TableSkeleton, EmptyState, formatRs } from "@/components/ui/Primitives";
-import { getCurrentNepaliDate, getPreviousNepaliMonth } from "@/lib/domain/nepali-date";
+import {
+  compareNepaliMonths,
+  getCurrentNepaliDate,
+  getPreviousNepaliMonth,
+} from "@/lib/domain/nepali-date";
 import { useAnalyticsQuery, useOverviewQuery } from "@/hooks/queries/useDashboardQueries";
 import {
   CashflowTrendChart,
@@ -43,6 +48,17 @@ export default function AdminView() {
   const ledgerSummary = data?.ledgerSummary;
   const nav = data?.nav;
   const baseline = data?.baseline;
+  const publishedAudit = data?.organization?.publishedAudit;
+  const latestPublishedStr =
+    publishedAudit?.latestPublishedMonth && publishedAudit?.latestPublishedYear
+      ? `${publishedAudit.latestPublishedMonth} ${publishedAudit.latestPublishedYear}`
+      : "";
+  const prevCompletedMonthStr = getPreviousNepaliMonth(
+    `${todayBs.monthName || "Baisakh"} ${todayBs.year || 2083}`
+  );
+  const auditPublishOverdue =
+    Boolean(prevCompletedMonthStr) &&
+    (!latestPublishedStr || compareNepaliMonths(latestPublishedStr, prevCompletedMonthStr) < 0);
 
   const isAll = selectedMonth === "all";
   const prevMonthLabel = isAll
@@ -126,6 +142,13 @@ export default function AdminView() {
                 setSelectedYear(y);
               }}
             />
+            <Link
+              href="/dashboard?view=nav-entry"
+              className="h-9 px-3 rounded-xl border border-emerald-200 dark:border-emerald-500/30 bg-emerald-50/70 dark:bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-500/20 inline-flex items-center gap-1.5 text-xs font-semibold"
+            >
+              <Calculator className="w-4 h-4" />
+              Entry NAV
+            </Link>
             <SyncAllButton />
             <button
               type="button"
@@ -140,6 +163,26 @@ export default function AdminView() {
           </div>
         }
       />
+
+      {/* Gentle Late-Audit Reminder Banner for Admin */}
+      {!isLoading && auditPublishOverdue && (
+        <Link
+          href="/dashboard?view=reports"
+          className="flex items-center justify-between gap-4 p-4 rounded-2xl border border-indigo-200 dark:border-indigo-500/30 bg-indigo-50/70 dark:bg-indigo-500/10 hover:bg-indigo-50 dark:hover:bg-indigo-500/15 transition-colors"
+        >
+          <div>
+            <p className="text-sm font-bold text-indigo-950 dark:text-indigo-100">
+              Pending Monthly Audit Publication ({prevCompletedMonthStr})
+            </p>
+            <p className="text-xs text-indigo-800 dark:text-indigo-300 mt-0.5">
+              {latestPublishedStr
+                ? `Members can currently view audited reports up to ${latestPublishedStr}. Open Reports to publish ${prevCompletedMonthStr} when ready.`
+                : `No monthly audit report has been published to members yet. Open Reports to publish ${prevCompletedMonthStr}.`}
+            </p>
+          </div>
+          <ArrowRight className="w-4 h-4 text-indigo-700 dark:text-indigo-300 shrink-0" />
+        </Link>
+      )}
 
       {/* Actionable Pending Alerts */}
       {((data?.pendingDepositsCount || 0) > 0 || (data?.pendingLoansCount || 0) > 0) && (

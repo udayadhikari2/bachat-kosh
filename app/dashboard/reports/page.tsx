@@ -1,6 +1,7 @@
 "use client";
 
 import { useMemo, useState } from "react";
+import { useSession } from "next-auth/react";
 import toast from "react-hot-toast";
 import {
   Printer,
@@ -10,18 +11,29 @@ import {
   Wallet,
   HandCoins,
   Users,
+  Megaphone,
+  Loader2,
+  CheckCircle2,
+  Lock,
+  CalendarRange,
 } from "lucide-react";
 import PageHeader from "@/components/dashboard/PageHeader";
+import FiscalYearReportTab from "@/components/dashboard/FiscalYearReportTab";
+import {
+  publishMonthlyReportNotice,
+  updatePublishedAuditCutoff,
+} from "@/lib/actions/notification";
 import { NepaliMonthPicker } from "@/components/ui/NepaliMonthPicker";
 import { StatusBadge, TableSkeleton, EmptyState, formatRs } from "@/components/ui/Primitives";
 import {
+  compareNepaliMonths,
   formatNepaliDate,
   getCurrentNepaliDate,
   getPreviousNepaliMonth,
 } from "@/lib/domain/nepali-date";
-import { useReportsQuery } from "@/hooks/queries/useDashboardQueries";
+import { useInvalidateFinance, useReportsQuery } from "@/hooks/queries/useDashboardQueries";
 
-type ReportTab = "financial" | "deposits" | "loans" | "equity";
+type ReportTab = "financial" | "deposits" | "loans" | "equity" | "fiscal";
 
 function MemberCell({
   name,
@@ -52,17 +64,62 @@ function MemberCell({
 }
 
 export default function ReportsPage() {
+  const { data: session } = useSession();
+  const isPrimaryAdmin =
+    (session?.user as { role?: string } | undefined)?.role === "ADMIN" ||
+    (session?.user as { role?: string } | undefined)?.role === "DEVELOPER";
   const todayBs = getCurrentNepaliDate();
   const [month, setMonth] = useState(todayBs.monthName || "Baisakh");
   const [year, setYear] = useState(todayBs.year || 2083);
   const [activeTab, setActiveTab] = useState<ReportTab>("financial");
   const [includeCompletedLoans, setIncludeCompletedLoans] = useState(false);
+  const [publishing, setPublishing] = useState(false);
+  const invalidateFinance = useInvalidateFinance();
 
   const monthStr = `${month} ${year}`;
   const prevMonthLabel = `Up to ${getPreviousNepaliMonth(monthStr)}`;
   const { data, isLoading } = useReportsQuery(monthStr);
 
   const org = data?.organization;
+  const publishedAudit = org?.publishedAudit;
+  const latestPublishedStr =
+    publishedAudit?.latestPublishedMonth && publishedAudit?.latestPublishedYear
+      ? `${publishedAudit.latestPublishedMonth} ${publishedAudit.latestPublishedYear}`
+      : "";
+  const isCurrentSelectionPublished =
+    Boolean(latestPublishedStr) && compareNepaliMonths(monthStr, latestPublishedStr) <= 0;
+
+  const handlePublishReportNotice = async () => {
+    setPublishing(true);
+    try {
+      const res = await publishMonthlyReportNotice(monthStr);
+      if (!res.success) {
+        toast.error(("error" in res && res.error) || "Could not publish audit report");
+        return;
+      }
+      toast.success(
+        `Audit published up to ${monthStr}! Members can now view & download reports up to ${monthStr}.`
+      );
+      invalidateFinance();
+    } finally {
+      setPublishing(false);
+    }
+  };
+
+  const handleUnpublishCutoff = async () => {
+    setPublishing(true);
+    try {
+      const res = await updatePublishedAuditCutoff(null);
+      if (!res.success) {
+        toast.error(("error" in res && res.error) || "Could not clear published cutoff");
+        return;
+      }
+      toast.success("Member audit visibility cleared until you publish again.");
+      invalidateFinance();
+    } finally {
+      setPublishing(false);
+    }
+  };
   const stats = data?.stats;
   const health = data?.health;
   const ledger = data?.ledger;
@@ -466,6 +523,7 @@ export default function ReportsPage() {
     { id: "deposits" as const, label: "Monthly Deposits", icon: Wallet },
     { id: "loans" as const, label: "Loan Portfolio", icon: HandCoins },
     { id: "equity" as const, label: "Member Equity Audit", icon: Users },
+    { id: "fiscal" as const, label: "Fiscal Year (AGM)", icon: CalendarRange },
   ];
 
   return (
@@ -506,6 +564,19 @@ export default function ReportsPage() {
               </button>
               <button
                 type="button"
+                onClick={handlePublishReportNotice}
+                disabled={isLoading || publishing}
+                className="h-9 px-3.5 rounded-xl border border-indigo-200 dark:border-indigo-500/30 bg-indigo-50 dark:bg-indigo-500/10 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+              >
+                {publishing ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Megaphone className="w-4 h-4" />
+                )}
+                Publish Audit ({monthStr})
+              </button>
+              <button
+                type="button"
                 onClick={handleExportPdf}
                 disabled={isLoading}
                 className="h-9 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer"
@@ -516,6 +587,54 @@ export default function ReportsPage() {
             </div>
           }
         />
+
+        {/* Member Publish Cutoff Status Bar */}
+        <div
+          className={`flex flex-wrap items-center justify-between gap-3 px-4 py-3 rounded-xl border text-xs ${
+            latestPublishedStr
+              ? "bg-emerald-50/70 dark:bg-emerald-500/10 border-emerald-200 dark:border-emerald-500/30 text-emerald-900 dark:text-emerald-200"
+              : "bg-amber-50/70 dark:bg-amber-500/10 border-amber-200 dark:border-amber-500/30 text-amber-900 dark:text-amber-200"
+          }`}
+        >
+          <div className="flex items-center gap-2">
+            {latestPublishedStr ? (
+              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+            ) : (
+              <Lock className="w-4 h-4 text-amber-600 shrink-0" />
+            )}
+            <span>
+              {latestPublishedStr ? (
+                <>
+                  <strong>Published to Members Up To: {latestPublishedStr}</strong>
+                  {publishedAudit?.publishedAt
+                    ? ` (Published ${formatNepaliDate(publishedAudit.publishedAt)})`
+                    : ""}
+                  {!isCurrentSelectionPublished && (
+                    <span className="ml-1.5 font-semibold text-amber-700 dark:text-amber-300">
+                      • {monthStr} is currently hidden from members until published.
+                    </span>
+                  )}
+                </>
+              ) : (
+                <>
+                  <strong>No Audit Published to Members Yet:</strong> Click{" "}
+                  <em>Publish Audit ({monthStr})</em> when ready so members can view &amp; download
+                  audited reports up to that month.
+                </>
+              )}
+            </span>
+          </div>
+          {latestPublishedStr && isPrimaryAdmin && (
+            <button
+              type="button"
+              disabled={publishing}
+              onClick={handleUnpublishCutoff}
+              className="font-semibold text-rose-700 dark:text-rose-400 hover:underline cursor-pointer shrink-0 disabled:opacity-50"
+            >
+              Hide All From Members
+            </button>
+          )}
+        </div>
 
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap gap-1.5 p-1 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 w-fit">
@@ -1119,6 +1238,8 @@ export default function ReportsPage() {
             </div>
           </div>
         )}
+
+        {activeTab === "fiscal" && <FiscalYearReportTab baselineYear={baseline.year} />}
       </div>
     </div>
   );

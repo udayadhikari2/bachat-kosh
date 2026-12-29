@@ -9,6 +9,7 @@ import AggregationsPage from "@/app/dashboard/deposits/aggregation/page";
 import LoansPage from "@/app/dashboard/loans/page";
 import BankLedgerPage from "@/app/dashboard/bank-ledger/page";
 import ExternalFundsPage from "@/app/dashboard/external-funds/page";
+import NavEntryPage from "@/app/dashboard/nav-entry/page";
 import ReportsPage from "@/app/dashboard/reports/page";
 import UsersPage from "@/app/dashboard/users/page";
 import NotificationsPage from "@/app/dashboard/notifications/page";
@@ -36,6 +37,8 @@ function AdminWorkspaceInner() {
       return <BankLedgerPage />;
     case "external-funds":
       return <ExternalFundsPage />;
+    case "nav-entry":
+      return <NavEntryPage />;
     case "reports":
       return <ReportsPage />;
     case "users":

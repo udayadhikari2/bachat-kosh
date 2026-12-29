@@ -3,7 +3,8 @@
 import { Suspense, useEffect, useMemo, useState } from "react";
 import { useSession } from "next-auth/react";
 import { useSearchParams } from "next/navigation";
-import { AlertCircle, ArrowLeftRight, RefreshCw, Users } from "lucide-react";
+import toast from "react-hot-toast";
+import { AlertCircle, ArrowLeftRight, RefreshCw, Users, Check, X, UserPlus } from "lucide-react";
 import MemberHomeTab from "./member/MemberHomeTab";
 import MemberDepositTab from "./member/MemberDepositTab";
 import MemberLoansTab from "./member/MemberLoansTab";
@@ -12,9 +13,11 @@ import MemberSettingsTab from "./member/MemberSettingsTab";
 import SubmitDepositForm, { type SwitchableAccount } from "./SubmitDepositForm";
 import { TableSkeleton, formatRs } from "@/components/ui/Primitives";
 import {
+  useFamilyRequestsQuery,
   useInvalidateFinance,
   useMemberDashboardQuery,
 } from "@/hooks/queries/useDashboardQueries";
+import { respondFamilyLinkRequest } from "@/lib/actions/family";
 
 function UserViewInner() {
   const { data: session } = useSession();
@@ -52,7 +55,30 @@ function UserViewInner() {
     effectiveUserId,
     Boolean(effectiveUserId)
   );
+  const { data: familyReqs } = useFamilyRequestsQuery(Boolean(sessionUser?.id));
   const invalidateFinance = useInvalidateFinance();
+  const [respondingReqId, setRespondingReqId] = useState<string | null>(null);
+
+  const incomingRequests = familyReqs?.incoming || [];
+
+  const handleRespondFamilyReq = async (requestId: string, decision: "APPROVE" | "REJECT") => {
+    setRespondingReqId(requestId);
+    try {
+      const res = await respondFamilyLinkRequest({ requestId, decision });
+      if (!res.success) {
+        toast.error(res.error || "Could not process request");
+        return;
+      }
+      toast.success(
+        decision === "APPROVE"
+          ? "Family account linked! You can now switch & bundle deposits."
+          : "Family link request declined."
+      );
+      invalidateFinance();
+    } finally {
+      setRespondingReqId(null);
+    }
+  };
 
   const switchableAccounts = useMemo<SwitchableAccount[]>(() => {
     if (sessionUser?.isMinor) return [];
@@ -131,6 +157,57 @@ function UserViewInner() {
 
   return (
     <div className="space-y-5">
+      {/* Incoming Mutual-Approval Family Link Requests Banner */}
+      {incomingRequests.length > 0 && (
+        <div className="no-print rounded-2xl border border-indigo-200 dark:border-indigo-500/30 bg-indigo-50/75 dark:bg-indigo-500/10 p-4 space-y-2.5">
+          <div className="flex items-center gap-2 text-xs font-bold text-indigo-900 dark:text-indigo-200">
+            <UserPlus className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+            <span>
+              {incomingRequests.length} Incoming Family Account Link Request
+              {incomingRequests.length > 1 ? "s" : ""} (Mutual Approval Required)
+            </span>
+          </div>
+          <div className="space-y-2">
+            {incomingRequests.map((req: any) => (
+              <div
+                key={req._id}
+                className="flex flex-wrap items-center justify-between gap-3 p-3 rounded-xl bg-white dark:bg-slate-900 border border-indigo-200/70 dark:border-indigo-500/20 text-xs"
+              >
+                <div>
+                  <p className="font-bold text-slate-900 dark:text-white">
+                    {req.requesterId?.name || "Member"} (#{req.requesterId?.accountNumber || "—"})
+                  </p>
+                  <p className="text-slate-500">
+                    Requests to link as <strong>{req.inverseRelationship}</strong> (allows mutual
+                    account switching &amp; bundled deposits)
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={respondingReqId === req._id}
+                    onClick={() => handleRespondFamilyReq(req._id, "APPROVE")}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold cursor-pointer disabled:opacity-50"
+                  >
+                    <Check className="w-3.5 h-3.5" />
+                    Approve Link
+                  </button>
+                  <button
+                    type="button"
+                    disabled={respondingReqId === req._id}
+                    onClick={() => handleRespondFamilyReq(req._id, "REJECT")}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-rose-200 dark:border-rose-500/30 text-rose-600 dark:text-rose-400 hover:bg-rose-50 font-semibold cursor-pointer disabled:opacity-50"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    Decline
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* Persistent Global Linked Account Switcher (Visible on every tab whenever linked accounts exist!) */}
       {switchableAccounts.length > 1 && (
         <div className="no-print rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-4 py-3 shadow-xs flex flex-wrap items-center justify-between gap-3">

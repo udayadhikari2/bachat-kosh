@@ -5,7 +5,15 @@ import { revalidatePath } from "next/cache";
 import connectDB from "@/lib/db";
 import Notification from "@/lib/models/Notification";
 import User from "@/lib/models/User";
-import { requireSession, actionErrorResponse } from "@/lib/auth/guards";
+import { requireOrgAdmin, requireSession, actionErrorResponse } from "@/lib/auth/guards";
+import {
+  dispatchOrgReminders,
+  ensureMemberAutoReminders,
+  publishMonthlyReportBroadcast,
+  setPublishedAuditCutoff,
+} from "@/lib/services/notification-service";
+import { sendBatchOrgEmails } from "@/lib/email/email-service";
+import { buildOccasionEmail } from "@/lib/email/templates";
 
 export async function sendNotification(data: {
   senderId?: string;
@@ -15,6 +23,8 @@ export async function sendNotification(data: {
   message: string;
   type?: "INFO" | "WARNING" | "SUCCESS";
   organizationId?: string;
+  sendEmail?: boolean;
+  isFestive?: boolean;
 }) {
   try {
     const actor = await requireSession({ verifyActive: true });
@@ -105,7 +115,82 @@ export async function sendNotification(data: {
     }
 
     revalidatePath("/dashboard");
-    return { success: true };
+
+    let emailSummary: { sentCount: number; failedCount: number; skippedCount: number } | undefined;
+    if (data.sendEmail && orgIdStr) {
+      emailSummary = await sendBatchOrgEmails({
+        organizationId: orgIdStr,
+        userIds: data.recipientIds && data.recipientIds.length > 0 ? data.recipientIds : undefined,
+        targetRole:
+          data.recipientIds && data.recipientIds.length > 0
+            ? undefined
+            : data.targetRole === "ADMIN" || data.targetRole === "USER" || data.targetRole === "ALL"
+              ? data.targetRole
+              : "USER",
+        category: data.isFestive ? "OCCASION" : "SYSTEM",
+        buildForUser: ({ ctx, user }) =>
+          buildOccasionEmail({
+            orgName: ctx.orgName,
+            templateConfig: ctx.templateConfig,
+            recipientName: user.name,
+            title,
+            message,
+            isFestive: Boolean(data.isFestive),
+          }),
+      });
+    }
+
+    return { success: true, emailSummary };
+  } catch (error) {
+    return actionErrorResponse(error);
+  }
+}
+
+export async function sendAutomatedOrgReminders(organizationId?: string) {
+  try {
+    const { user, organizationId: scopedOrgId } = await requireOrgAdmin(organizationId, {
+      allowSecondary: true,
+      allowDeveloper: true,
+    });
+    const res = await dispatchOrgReminders(scopedOrgId, user.id);
+    if (!res.success) return res;
+    revalidatePath("/dashboard/notifications");
+    return res;
+  } catch (error) {
+    return actionErrorResponse(error);
+  }
+}
+
+export async function publishMonthlyReportNotice(monthStr: string, organizationId?: string) {
+  try {
+    const { user, organizationId: scopedOrgId } = await requireOrgAdmin(organizationId, {
+      allowSecondary: true,
+      allowDeveloper: true,
+    });
+    const res = await publishMonthlyReportBroadcast(scopedOrgId, monthStr, user.id);
+    if (!res.success) return res;
+    revalidatePath("/dashboard/reports");
+    revalidatePath("/dashboard");
+    return res;
+  } catch (error) {
+    return actionErrorResponse(error);
+  }
+}
+
+export async function updatePublishedAuditCutoff(
+  monthStr: string | null,
+  organizationId?: string
+) {
+  try {
+    const { user, organizationId: scopedOrgId } = await requireOrgAdmin(organizationId, {
+      allowSecondary: false,
+      allowDeveloper: true,
+    });
+    const res = await setPublishedAuditCutoff(scopedOrgId, monthStr, user.id);
+    if (!res.success) return res;
+    revalidatePath("/dashboard/reports");
+    revalidatePath("/dashboard");
+    return res;
   } catch (error) {
     return actionErrorResponse(error);
   }
@@ -115,6 +200,11 @@ export async function getNotifications(limit = 30) {
   try {
     const actor = await requireSession();
     await connectDB();
+
+    // Idempotently ensure private monthly-due & loan-due reminders for regular members
+    if (actor.role === "USER") {
+      await ensureMemberAutoReminders(actor.id);
+    }
 
     const userIdObj = new mongoose.Types.ObjectId(actor.id);
     const orgIdObj = actor.organizationId
@@ -157,6 +247,8 @@ export async function getNotifications(limit = 30) {
         ...n,
         _id: n._id.toString(),
         isRead: read,
+        isBroadcast,
+        category: n.category || (isBroadcast ? "ANNOUNCEMENT" : "SYSTEM"),
       };
     });
 

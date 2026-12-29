@@ -13,6 +13,8 @@ import {
   Plus,
   X,
   Info,
+  Lock,
+  CheckSquare,
 } from "lucide-react";
 import { AppModal } from "@/components/ui/Modal";
 import { NepaliMonthPicker } from "@/components/ui/NepaliMonthPicker";
@@ -20,7 +22,9 @@ import NepaliDatePicker from "@/components/dashboard/NepaliDatePicker";
 import { formatRs } from "@/components/ui/Primitives";
 import { getCurrentNepaliDate, parseNepaliMonth } from "@/lib/domain/nepali-date";
 import { calculateDepositBreakdown, type DepositType } from "@/lib/domain/deposit-math";
+import { compressImageFile } from "@/lib/utils/compress-image";
 import { createDeposit, createMultipleDeposits } from "@/lib/actions/deposit";
+import { useLinkedMonthStatusQuery } from "@/hooks/queries/useDashboardQueries";
 
 export interface SwitchableAccount {
   _id: string;
@@ -83,8 +87,23 @@ export default function SubmitDepositForm({
   const availableCredit = Math.max(0, Number(memberData?.user?.advanceBalance) || 0);
   const targetMonthStr = `${month} ${year}`;
 
+  // Live per-account paid/pending status check for duplicate-month lock across ALL linked family accounts!
+  const allCandidateIds = useMemo(
+    () =>
+      [memberData?.user?._id, ...otherLinked.map((a) => a._id)].filter(Boolean) as string[],
+    [memberData?.user?._id, otherLinked]
+  );
+  const { data: linkedStatusMap = {} } = useLinkedMonthStatusQuery(
+    targetMonthStr,
+    allCandidateIds,
+    open && allCandidateIds.length > 0
+  );
+
+  const primaryMonthStatus = linkedStatusMap[memberData?.user?._id]?.status;
+
   // Detect if the active member already has an APPROVED or PENDING MONTHLY deposit for this month
   const alreadyPaidPrimary = useMemo(() => {
+    if (primaryMonthStatus === "APPROVED" || primaryMonthStatus === "PENDING") return true;
     const timeline = memberData?.timeline || [];
     const targetNorm = parseNepaliMonth(targetMonthStr).normalized.toLowerCase();
     return timeline.some(
@@ -94,7 +113,23 @@ export default function SubmitDepositForm({
         (t.status === "APPROVED" || t.status === "PENDING") &&
         parseNepaliMonth(t.month || "").normalized.toLowerCase() === targetNorm
     );
-  }, [memberData?.timeline, targetMonthStr]);
+  }, [primaryMonthStatus, memberData?.timeline, targetMonthStr]);
+
+  const isAccountLockedForMonthly = (uid: string) => {
+    if (depositType !== "MONTHLY") return false;
+    const st = linkedStatusMap[uid]?.status;
+    return st === "APPROVED" || st === "PENDING";
+  };
+
+  const unpaidLinkedAccounts = useMemo(
+    () => otherLinked.filter((a) => !isAccountLockedForMonthly(a._id)),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [otherLinked, linkedStatusMap, depositType]
+  );
+
+  const [includePrimary, setIncludePrimary] = useState(true);
+  const effectiveIncludePrimary =
+    depositType === "ADVANCE" ? true : !alreadyPaidPrimary ? true : includePrimary;
 
   const breakdown = useMemo(
     () =>
@@ -139,11 +174,40 @@ export default function SubmitDepositForm({
   );
 
   const selectedExtraAccounts = useMemo(
-    () => otherLinked.filter((a) => extraAccountIds.includes(a._id)),
-    [otherLinked, extraAccountIds]
+    () =>
+      otherLinked.filter(
+        (a) => extraAccountIds.includes(a._id) && !isAccountLockedForMonthly(a._id)
+      ),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [otherLinked, extraAccountIds, linkedStatusMap, depositType]
   );
 
+  const selectAllUnpaidLinked = () => {
+    const unpaidIds = unpaidLinkedAccounts.map((a) => a._id);
+    setExtraAccountIds(unpaidIds);
+    setExtraAmounts((prev) => {
+      const next = { ...prev };
+      for (const id of unpaidIds) {
+        if (!next[id]) {
+          next[id] = String(
+            depositType === "MONTHLY" ? linkedBaseBreakdown.requiredTotal : monthlyFee
+          );
+        }
+      }
+      return next;
+    });
+    if (alreadyPaidPrimary && depositType === "MONTHLY") {
+      setIncludePrimary(false);
+    }
+  };
+
   const toggleExtraAccount = (acc: SwitchableAccount) => {
+    if (isAccountLockedForMonthly(acc._id)) {
+      toast.error(
+        `${acc.name} already has a ${linkedStatusMap[acc._id]?.status?.toLowerCase()} monthly deposit for ${targetMonthStr} (locked against duplicates).`
+      );
+      return;
+    }
     setExtraAccountIds((prev) => {
       if (prev.includes(acc._id)) {
         return prev.filter((id) => id !== acc._id);
@@ -159,7 +223,7 @@ export default function SubmitDepositForm({
   };
 
   const grandTotalCash = useMemo(() => {
-    const primaryCash = Math.max(0, Number(cashAmount) || 0);
+    const primaryCash = effectiveIncludePrimary ? Math.max(0, Number(cashAmount) || 0) : 0;
     const extrasCash = selectedExtraAccounts.reduce((sum, acc) => {
       const val = Math.max(
         0,
@@ -168,7 +232,13 @@ export default function SubmitDepositForm({
       return sum + val;
     }, 0);
     return primaryCash + extrasCash;
-  }, [cashAmount, selectedExtraAccounts, extraAmounts, linkedBaseBreakdown.requiredTotal]);
+  }, [
+    effectiveIncludePrimary,
+    cashAmount,
+    selectedExtraAccounts,
+    extraAmounts,
+    linkedBaseBreakdown.requiredTotal,
+  ]);
 
   const handleCopyAccount = async () => {
     const accNo = organization?.bankDetails?.accountNo;
@@ -186,13 +256,18 @@ export default function SubmitDepositForm({
   const handleFileUpload = async (file: File) => {
     setUploading(true);
     try {
+      const compressed = await compressImageFile(file, { maxDimension: 1400, quality: 0.82 });
       const fd = new FormData();
-      fd.append("file", file);
+      fd.append("file", compressed);
       fd.append("category", "proofs");
-      const res = await fetch("/api/v1/uploads", { method: "POST", body: fd });
-      const json = await res.json();
-      if (!res.ok || !json.success) {
-        toast.error(json.error || "Image upload failed");
+      const res = await fetch("/api/v1/uploads", {
+        method: "POST",
+        body: fd,
+        credentials: "same-origin",
+      });
+      const json = await res.json().catch(() => null);
+      if (!res.ok || !json?.success) {
+        toast.error(json?.error || "Image upload failed");
         return;
       }
       setProofUrl(json.url);
@@ -251,19 +326,26 @@ export default function SubmitDepositForm({
       }
 
       // Multi-account linked family deposit submission (ONE shared receipt!)
+      const totalAccountCount =
+        (effectiveIncludePrimary ? 1 : 0) + selectedExtraAccounts.length;
       const items = [
-        {
-          userId: memberData.user._id,
-          organizationId: orgId,
-          amount: cash,
-          creditUsed: creditToUse,
-          month: targetMonthStr,
-          depositDate,
-          depositType,
-          proof: proofUrl,
-          remarks: remarks || `Combined family deposit (${selectedExtraAccounts.length + 1} accounts)`,
-          status: "PENDING" as const,
-        },
+        ...(effectiveIncludePrimary
+          ? [
+              {
+                userId: memberData.user._id,
+                organizationId: orgId,
+                amount: cash,
+                creditUsed: creditToUse,
+                month: targetMonthStr,
+                depositDate,
+                depositType,
+                proof: proofUrl,
+                remarks:
+                  remarks || `Combined family deposit (${totalAccountCount} accounts)`,
+                status: "PENDING" as const,
+              },
+            ]
+          : []),
         ...selectedExtraAccounts.map((acc) => {
           const accCash = Math.max(
             0,
@@ -284,7 +366,7 @@ export default function SubmitDepositForm({
             proof: proofUrl,
             remarks:
               remarks ||
-              `Combined family deposit by ${memberData.user.name} (${selectedExtraAccounts.length + 1} accounts)`,
+              `Combined family deposit by ${memberData.user.name} (${totalAccountCount} account${totalAccountCount > 1 ? "s" : ""})`,
             status: "PENDING" as const,
           };
         }),
@@ -382,16 +464,31 @@ export default function SubmitDepositForm({
           </div>
         </div>
 
-        {/* Duplicate Month -> Auto Advance Credit Notice */}
+        {/* Duplicate Month Lock / Auto-Advance Notice */}
         {depositType === "MONTHLY" && alreadyPaidPrimary && (
-          <div className="p-3 rounded-xl bg-indigo-50 dark:bg-indigo-500/15 border border-indigo-200 dark:border-indigo-500/30 flex items-start gap-2.5 text-xs text-indigo-900 dark:text-indigo-200">
-            <Info className="w-4 h-4 shrink-0 mt-0.5 text-indigo-600 dark:text-indigo-400" />
-            <span>
-              <strong>{targetMonthStr}</strong> already has a monthly deposit for{" "}
-              <strong>{memberData?.user?.name}</strong>. Duplicate monthly deposits are not allowed
-              — this payment will automatically be added to your{" "}
-              <strong>Advance Credit Wallet</strong> (Rs. 0 fine).
-            </span>
+          <div className="p-3 rounded-xl bg-indigo-50 dark:bg-indigo-500/15 border border-indigo-200 dark:border-indigo-500/30 space-y-2 text-xs text-indigo-900 dark:text-indigo-200">
+            <div className="flex items-start gap-2.5">
+              <Lock className="w-4 h-4 shrink-0 mt-0.5 text-indigo-600 dark:text-indigo-400" />
+              <span>
+                <strong>{targetMonthStr}</strong> is already{" "}
+                <strong>{(primaryMonthStatus || "PAID").toLowerCase()}</strong> for{" "}
+                <strong>{memberData?.user?.name}</strong> (duplicate monthly deposit locked).
+                {otherLinked.length > 0
+                  ? " You can pay only for unpaid linked family accounts below, or include yours as Advance Credit."
+                  : " Submitting cash for this month will automatically credit your Advance Wallet (Rs. 0 fine)."}
+              </span>
+            </div>
+            {selectedExtraAccounts.length > 0 && (
+              <label className="inline-flex items-center gap-2 font-semibold cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={includePrimary}
+                  onChange={(e) => setIncludePrimary(e.target.checked)}
+                  className="rounded border-indigo-300 text-indigo-600"
+                />
+                Include {memberData?.user?.name} as Advance Credit top-up
+              </label>
+            )}
           </div>
         )}
 
@@ -444,33 +541,65 @@ export default function SubmitDepositForm({
           </label>
         )}
 
-        {/* Add Linked Family / Minor Account(s) to Deposit Together! */}
+        {/* Add Linked Family / Minor Account(s) with Per-Account Duplicate-Month Lock! */}
         {otherLinked.length > 0 && (
           <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 space-y-3">
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <p className="text-xs font-bold text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
                 <Users className="w-3.5 h-3.5 text-emerald-600" />
-                Add Linked Family Account(s) to This Deposit
+                Bundle Linked Family Accounts (1 Shared Receipt)
               </p>
-              <span className="text-[11px] text-slate-500">1 shared receipt</span>
+              {unpaidLinkedAccounts.length > 0 && (
+                <button
+                  type="button"
+                  onClick={selectAllUnpaidLinked}
+                  className="inline-flex items-center gap-1 text-[11px] font-semibold text-emerald-600 dark:text-emerald-400 hover:underline cursor-pointer"
+                >
+                  <CheckSquare className="w-3.5 h-3.5" />
+                  Select All Unpaid ({unpaidLinkedAccounts.length})
+                </button>
+              )}
             </div>
 
             <div className="flex flex-wrap gap-1.5">
               {otherLinked.map((acc) => {
-                const added = extraAccountIds.includes(acc._id);
+                const locked = isAccountLockedForMonthly(acc._id);
+                const st = linkedStatusMap[acc._id]?.status;
+                const added = !locked && extraAccountIds.includes(acc._id);
                 return (
                   <button
                     key={acc._id}
                     type="button"
+                    disabled={locked}
                     onClick={() => toggleExtraAccount(acc)}
-                    className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-colors cursor-pointer ${
-                      added
-                        ? "bg-emerald-600 text-white border-emerald-600"
-                        : "bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:border-emerald-400"
+                    title={
+                      locked
+                        ? `Duplicate lock: ${acc.name} is already ${st?.toLowerCase()} for ${targetMonthStr}`
+                        : `Include ${acc.name}`
+                    }
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition-colors ${
+                      locked
+                        ? "bg-slate-100 dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-400 cursor-not-allowed"
+                        : added
+                          ? "bg-emerald-600 text-white border-emerald-600 cursor-pointer"
+                          : "bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:border-emerald-400 cursor-pointer"
                     }`}
                   >
-                    {added ? <X className="w-3 h-3" /> : <Plus className="w-3 h-3" />}
-                    {acc.name} (#{acc.accountNumber})
+                    {locked ? (
+                      <Lock className="w-3 h-3" />
+                    ) : added ? (
+                      <X className="w-3 h-3" />
+                    ) : (
+                      <Plus className="w-3 h-3" />
+                    )}
+                    <span>
+                      {acc.name} (#{acc.accountNumber})
+                    </span>
+                    {locked && (
+                      <span className="text-[10px] font-bold uppercase opacity-80">
+                        • {st === "APPROVED" ? "Paid" : "Pending"}
+                      </span>
+                    )}
                   </button>
                 );
               })}
@@ -586,7 +715,9 @@ export default function SubmitDepositForm({
           {selectedExtraAccounts.length > 0 && (
             <div className="flex justify-between pt-2 mt-1 border-t border-slate-200 dark:border-slate-800 text-sm font-extrabold text-emerald-700 dark:text-emerald-300">
               <span>
-                Combined Transfer Total ({selectedExtraAccounts.length + 1} accounts)
+                Combined Transfer Total (
+                {(effectiveIncludePrimary ? 1 : 0) + selectedExtraAccounts.length} account
+                {(effectiveIncludePrimary ? 1 : 0) + selectedExtraAccounts.length === 1 ? "" : "s"})
               </span>
               <span className="tabular-nums">{formatRs(grandTotalCash)}</span>
             </div>
@@ -616,15 +747,16 @@ export default function SubmitDepositForm({
                 </span>
               </>
             )}
-            <input
-              type="file"
-              accept="image/jpeg,image/png,image/webp"
-              className="hidden"
-              onChange={(e) => {
-                const f = e.target.files?.[0];
-                if (f) handleFileUpload(f);
-              }}
-            />
+              <input
+                type="file"
+                accept="image/*"
+                className="hidden"
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  e.target.value = "";
+                  if (f) handleFileUpload(f);
+                }}
+              />
           </label>
         </div>
 
@@ -656,7 +788,9 @@ export default function SubmitDepositForm({
           >
             {submitting && <Loader2 className="w-4 h-4 animate-spin" />}
             {selectedExtraAccounts.length > 0
-              ? `Submit ${selectedExtraAccounts.length + 1} Deposits`
+              ? `Submit ${(effectiveIncludePrimary ? 1 : 0) + selectedExtraAccounts.length} Deposit${
+                  (effectiveIncludePrimary ? 1 : 0) + selectedExtraAccounts.length === 1 ? "" : "s"
+                }`
               : "Submit Deposit"}
           </button>
         </div>

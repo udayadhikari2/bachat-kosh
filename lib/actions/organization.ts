@@ -141,7 +141,43 @@ export async function updateOrganization(id: string, formData: FormData) {
     await Organization.findByIdAndUpdate(id, { $set: setFields });
     revalidatePath("/dashboard/organizations");
     revalidatePath("/dashboard/settings");
-    return { success: true };
+    return { success: true as const };
+  } catch (error) {
+    return actionErrorResponse(error);
+  }
+}
+
+export async function updateOrganizationNotificationSettings(
+  id: string,
+  settings: {
+    broadcastLoanDisbursedToAll: boolean;
+    broadcastMonthlyReportPublished: boolean;
+    broadcastRateRevisionToAll: boolean;
+    autoMonthlyDepositReminder: boolean;
+    autoLoanDueReminder: boolean;
+    loanReminderDaysBefore: number;
+  }
+) {
+  try {
+    await requireOrgAdmin(id, { allowSecondary: false, allowDeveloper: true });
+    await connectDB();
+
+    const leadDays = Math.max(1, Math.min(60, Number(settings.loanReminderDaysBefore) || 15));
+    await Organization.findByIdAndUpdate(id, {
+      $set: {
+        notificationSettings: {
+          broadcastLoanDisbursedToAll: Boolean(settings.broadcastLoanDisbursedToAll),
+          broadcastMonthlyReportPublished: Boolean(settings.broadcastMonthlyReportPublished),
+          broadcastRateRevisionToAll: Boolean(settings.broadcastRateRevisionToAll),
+          autoMonthlyDepositReminder: Boolean(settings.autoMonthlyDepositReminder),
+          autoLoanDueReminder: Boolean(settings.autoLoanDueReminder),
+          loanReminderDaysBefore: leadDays,
+        },
+      },
+    });
+
+    revalidatePath("/dashboard/settings");
+    return { success: true as const };
   } catch (error) {
     return actionErrorResponse(error);
   }

@@ -16,7 +16,7 @@ export async function GET(req: NextRequest) {
     }
 
     const page = Number(searchParams.get("page") || 1);
-    const limit = Number(searchParams.get("limit") || 15);
+    const limit = Number(searchParams.get("limit") || 30);
     const search = searchParams.get("search") || undefined;
     const status = searchParams.get("status") || "all";
     const month = searchParams.get("month") || "all";

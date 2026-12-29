@@ -13,7 +13,13 @@ export interface IUser extends Document {
   isLoanApprover: boolean;
   isSecondaryAdmin: boolean;
   isActive: boolean;
+  emailVerified?: boolean;
+  emailVerifiedAt?: Date;
   advanceBalance: number;
+  /** Optional BS month (e.g. "Magh 2083") when a NAV-enrolled member begins regular monthly deposit obligations */
+  joinedMonth?: string;
+  /** Total Entry NAV capital paid by this member upon joining */
+  entryNavPaid?: number;
   dateOfBirth?: Date;
   isMinor: boolean;
   guardianId?: mongoose.Types.ObjectId;
@@ -29,8 +35,12 @@ export interface IUser extends Document {
   familyMembers: {
     memberId: mongoose.Types.ObjectId;
     relationship: string;
+    /** Whether financial/savings emails CC this linked family member (default true) */
+    ccEmails?: boolean;
   }[];
   allowFamilySwitch: boolean;
+  /** Master toggle for allowing linked family members to be CC'd on emails (default true) */
+  allowFamilyEmailCc?: boolean;
   notificationPrefs?: {
     push: boolean;
     sms: boolean;
@@ -44,7 +54,7 @@ const UserSchema: Schema = new Schema(
   {
     name: { type: String, required: true, trim: true },
     nickname: { type: String, trim: true },
-    email: { type: String, required: true, unique: true, lowercase: true, trim: true },
+    email: { type: String, required: true, lowercase: true, trim: true },
     password: { type: String, select: false },
     role: {
       type: String,
@@ -61,7 +71,11 @@ const UserSchema: Schema = new Schema(
     isLoanApprover: { type: Boolean, default: false },
     isSecondaryAdmin: { type: Boolean, default: false },
     isActive: { type: Boolean, default: true },
+    emailVerified: { type: Boolean, default: false },
+    emailVerifiedAt: { type: Date },
     advanceBalance: { type: Number, default: 0 },
+    joinedMonth: { type: String, trim: true },
+    entryNavPaid: { type: Number, default: 0 },
     dateOfBirth: { type: Date },
     isMinor: { type: Boolean, default: false },
     guardianId: { type: Schema.Types.ObjectId, ref: "User" },
@@ -78,9 +92,11 @@ const UserSchema: Schema = new Schema(
       {
         memberId: { type: Schema.Types.ObjectId, ref: "User" },
         relationship: { type: String },
+        ccEmails: { type: Boolean, default: true },
       },
     ],
     allowFamilySwitch: { type: Boolean, default: false },
+    allowFamilyEmailCc: { type: Boolean, default: true },
     notificationPrefs: {
       push: { type: Boolean, default: true },
       sms: { type: Boolean, default: true },
@@ -90,6 +106,11 @@ const UserSchema: Schema = new Schema(
   { timestamps: true }
 );
 
+UserSchema.index(
+  { email: 1 },
+  { unique: true, partialFilterExpression: { isMinor: false } }
+);
+UserSchema.index({ email: 1, isMinor: 1 });
 UserSchema.index({ organizationId: 1, role: 1, isActive: 1 });
 UserSchema.index({ organizationId: 1, name: 1 });
 UserSchema.index({ guardianId: 1 });

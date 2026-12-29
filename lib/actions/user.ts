@@ -9,6 +9,7 @@ import User from "@/lib/models/User";
 import Deposit from "@/lib/models/Deposit";
 import Loan from "@/lib/models/Loan";
 import AdminAudit from "@/lib/models/AdminAudit";
+import Notification from "@/lib/models/Notification";
 import AdvanceAdjustment from "@/lib/models/AdvanceAdjustment";
 import {
   requireDeveloper,
@@ -19,6 +20,14 @@ import {
 } from "@/lib/auth/guards";
 import { uploadValidatedImage } from "@/lib/services/storage";
 import { calculateAgeYears } from "@/lib/domain/nepali-date";
+import Organization from "@/lib/models/Organization";
+import { sendEmailToMember } from "@/lib/email/email-service";
+import {
+  buildWelcomeEmail,
+  formatMoney,
+  getPortalBaseUrl,
+  renderDynamicEmail,
+} from "@/lib/email/templates";
 
 const SAFE_ORG_PROJECTION = "name isActive bankDetails.bankName";
 const SAFE_FAMILY_PROJECTION =
@@ -35,7 +44,7 @@ export async function createUser(formData: FormData) {
 
     const name = String(formData.get("name") || "").trim();
     const nickname = String(formData.get("nickname") || "").trim() || undefined;
-    const email = String(formData.get("email") || "").toLowerCase().trim();
+    let email = String(formData.get("email") || "").toLowerCase().trim();
     const password = String(formData.get("password") || "").trim() || "User@123";
     const requestedRole = String(formData.get("role") || "USER");
     const accountNumber = String(formData.get("accountNumber") || "").trim();
@@ -45,8 +54,34 @@ export async function createUser(formData: FormData) {
     const phoneNumber = String(formData.get("phoneNumber") || "").trim() || undefined;
     const gender = (formData.get("gender") as string) || undefined;
 
+    const dobStr = formData.get("dateOfBirth") as string;
+    const dateOfBirth = dobStr ? new Date(dobStr) : undefined;
+    const explicitMinor = formData.get("isMinor");
+    let isMinor = explicitMinor === "true";
+    if (dateOfBirth && !Number.isNaN(dateOfBirth.getTime()) && explicitMinor === null) {
+      isMinor = calculateAgeYears(dateOfBirth) < 16;
+    }
+
+    const guardianId = (formData.get("guardianId") as string) || undefined;
+
+    // Minor accounts may automatically inherit their Parent/Guardian's email
+    if (isMinor && guardianId && !email) {
+      const guardianDoc = await User.findById(guardianId).select("email").lean();
+      if (guardianDoc?.email) {
+        email = guardianDoc.email.toLowerCase().trim();
+      }
+    }
+
     if (!name || !email || !accountNumber) {
       return { success: false, error: "Name, email, and account number are required." };
+    }
+
+    // Enforce unique email strictly across Major/Adult accounts (minors can share Parent email!)
+    if (!isMinor) {
+      const emailConflict = await User.exists({ email, isMinor: { $ne: true } });
+      if (emailConflict) {
+        return { success: false, error: "Email already exists on another major account." };
+      }
     }
 
     // Strict role escalation protection: only DEVELOPER can create ADMIN/DEVELOPER
@@ -63,15 +98,6 @@ export async function createUser(formData: FormData) {
       }
     }
 
-    const dobStr = formData.get("dateOfBirth") as string;
-    const dateOfBirth = dobStr ? new Date(dobStr) : undefined;
-    const explicitMinor = formData.get("isMinor");
-    let isMinor = explicitMinor === "true";
-    if (dateOfBirth && !Number.isNaN(dateOfBirth.getTime()) && explicitMinor === null) {
-      isMinor = calculateAgeYears(dateOfBirth) < 16;
-    }
-
-    const guardianId = (formData.get("guardianId") as string) || undefined;
     const familyMembersStr = formData.get("familyMembers") as string;
     let familyMembers: { memberId: string; relationship: string }[] = [];
     if (familyMembersStr) {
@@ -126,6 +152,35 @@ export async function createUser(formData: FormData) {
 
     const sanitized = await User.findById(newUser._id).lean();
     revalidatePath("/dashboard/users");
+
+    // Non-blocking Welcome Note email via Google SMTP:
+    // For minors (who cannot log in directly), send immediately to Parent/Guardian.
+    // Adult/major members receive their full Activated Welcome & Credentials Profile Note
+    // immediately after confirming their email via First-Login Activation OTP!
+    if (organizationId && newUser.isMinor && formData.get("sendWelcomeEmail") !== "false") {
+      const orgDoc = await Organization.findById(organizationId)
+        .select("config.monthlyDepositAmount")
+        .lean();
+      sendEmailToMember({
+        organizationId,
+        userId: newUser._id.toString(),
+        category: "WELCOME",
+        settingGate: "welcomeEmails",
+        allowFamilyCc: false,
+        build: ({ ctx, minorBanner }) =>
+          buildWelcomeEmail({
+            orgName: ctx.orgName,
+            templateConfig: ctx.templateConfig,
+            memberName: newUser.name,
+            accountNumber: newUser.accountNumber,
+            email: newUser.email,
+            monthlyDepositAmount: orgDoc?.config?.monthlyDepositAmount ?? 1000,
+            isMinor: Boolean(newUser.isMinor),
+            minorBanner,
+          }),
+      }).catch(() => {});
+    }
+
     return { success: true, data: JSON.parse(JSON.stringify(sanitized)) };
   } catch (error: unknown) {
     const err = error as { code?: number; keyValue?: Record<string, unknown> };
@@ -144,7 +199,7 @@ export async function updateUser(id: string, formData: FormData) {
     const { actor, isAdminActor } = await requireMemberAccess(id, { verifyActive: true });
     await connectDB();
 
-    const target = await User.findById(id).select("organizationId role").lean();
+    const target = await User.findById(id).select("organizationId role isMinor email").lean();
     if (!target) return { success: false, error: "User not found." };
 
     const updates: Record<string, unknown> = {};
@@ -202,6 +257,32 @@ export async function updateUser(id: string, formData: FormData) {
       if (formData.has("guardianId")) {
         const gId = formData.get("guardianId");
         updates.guardianId = gId ? String(gId) : null;
+      }
+
+      if (formData.has("dateOfBirth")) {
+        const dobRaw = String(formData.get("dateOfBirth") || "").trim();
+        if (dobRaw) {
+          const parsedDob = new Date(dobRaw);
+          if (!Number.isNaN(parsedDob.getTime())) updates.dateOfBirth = parsedDob;
+        }
+      }
+
+      const nextIsMinor =
+        typeof updates.isMinor === "boolean" ? updates.isMinor : Boolean(target.isMinor);
+      if (!nextIsMinor && typeof updates.email === "string" && updates.email) {
+        const conflict = await User.exists({
+          email: updates.email,
+          isMinor: { $ne: true },
+          _id: { $ne: id },
+        });
+        if (conflict) {
+          return { success: false, error: "Email already exists on another major account." };
+        }
+        // If Admin changed a member's email to a new address, require first-login OTP confirmation again
+        if (target.email && updates.email !== target.email.toLowerCase()) {
+          updates.emailVerified = false;
+          updates.emailVerifiedAt = null;
+        }
       }
 
       if (actor.role === "DEVELOPER" && formData.has("organizationId")) {
@@ -585,11 +666,68 @@ export async function adjustMemberAdvanceBalance(params: {
         { session }
       );
 
+      await Notification.create(
+        [
+          {
+            organizationId: new mongoose.Types.ObjectId(organizationId),
+            senderId: new mongoose.Types.ObjectId(actor.id),
+            recipientId: userDoc._id,
+            category: "DEPOSIT",
+            actionUrl: "/dashboard?tab=deposit",
+            title: "Advance Credit Wallet Updated",
+            message: `Your advance credit wallet was updated from Rs. ${previousBalance.toLocaleString()} to Rs. ${newBalance.toLocaleString()}. Reason: ${reason}`,
+            type: "INFO",
+            isRead: false,
+          },
+        ],
+        { session }
+      );
+
       return adjustment;
     });
 
     revalidatePath("/dashboard/users");
     revalidatePath("/dashboard");
+
+    // Non-blocking Advance Wallet email receipt
+    sendEmailToMember({
+      organizationId,
+      userId: params.targetUserId,
+      category: "DEPOSIT",
+      settingGate: "depositNotifications",
+      allowFamilyCc: true,
+      build: ({ ctx, recipientName, minorBanner }) => {
+        const rendered = renderDynamicEmail({
+          orgName: ctx.orgName,
+          templateConfig: ctx.templateConfig,
+          recipientName,
+          minorBanner,
+          badgeText: "Advance Wallet Updated",
+          badgeTone: "indigo",
+          headline: "Your Advance Credit Balance Was Updated",
+          introText: `Your cooperative advance credit wallet has been adjusted by the administrator. Reason: ${reason}`,
+          rows: [
+            { label: "Previous Advance Balance", value: formatMoney(result.previousBalance) },
+            {
+              label: "Adjustment",
+              value: `${result.delta >= 0 ? "+" : ""}${formatMoney(result.delta)}`,
+            },
+            {
+              label: "New Advance Balance",
+              value: formatMoney(result.newBalance),
+              highlight: true,
+            },
+          ],
+          ctaLabel: "View My Wallet",
+          ctaUrl: `${getPortalBaseUrl()}/dashboard?tab=deposit`,
+        });
+        return {
+          subject: `Advance Wallet Updated — Balance ${formatMoney(result.newBalance)}`,
+          ...rendered,
+        };
+      },
+    }).catch(() => {});
+
     return { success: true, data: JSON.parse(JSON.stringify(result)) };
   } catch (error) {
     return actionErrorResponse(error);

@@ -4,6 +4,7 @@ import { useMemo, useState } from "react";
 import toast from "react-hot-toast";
 import { Plus, Eye, Trash2, ArrowRightLeft, Loader2, Wallet } from "lucide-react";
 import { StatusBadge, EmptyState, formatRs } from "@/components/ui/Primitives";
+import { PaginationBar } from "@/components/ui/PaginationBar";
 import { ProofViewerModal } from "@/components/ui/ProofViewerModal";
 import { AppModal } from "@/components/ui/Modal";
 import { MemberSearchPicker } from "@/components/ui/MemberSearchPicker";
@@ -30,6 +31,15 @@ export default function MemberDepositTab({
   const deposits = useMemo(
     () => timeline.filter((t: any) => t.type === "DEPOSIT"),
     [timeline]
+  );
+
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(30);
+  const totalPages = Math.max(1, Math.ceil(deposits.length / pageSize));
+  const safePage = Math.min(page, totalPages);
+  const paginatedDeposits = useMemo(
+    () => deposits.slice((safePage - 1) * pageSize, safePage * pageSize),
+    [deposits, safePage, pageSize]
   );
 
   const [proofTarget, setProofTarget] = useState<{ id: string | null; url?: string | null }>({
@@ -154,7 +164,7 @@ export default function MemberDepositTab({
           />
         ) : (
           <div className="divide-y divide-slate-200 dark:divide-slate-800">
-            {deposits.map((dep: any) => (
+            {paginatedDeposits.map((dep: any) => (
               <div
                 key={dep.id}
                 className="px-6 py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
@@ -221,6 +231,16 @@ export default function MemberDepositTab({
               </div>
             ))}
           </div>
+        )}
+        {deposits.length > 0 && (
+          <PaginationBar
+            currentPage={safePage}
+            totalPages={totalPages}
+            totalItems={deposits.length}
+            pageSize={pageSize}
+            onPageChange={setPage}
+            onPageSizeChange={setPageSize}
+          />
         )}
       </div>
 

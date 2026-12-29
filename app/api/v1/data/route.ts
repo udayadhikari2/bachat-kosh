@@ -13,6 +13,11 @@ import { GET as getAnalytics } from "@/app/api/v1/analytics/route";
 import { GET as getMember360 } from "@/app/api/v1/member-360/route";
 import { GET as getLoan360 } from "@/app/api/v1/loan-360/route";
 import { GET as getMemberReport } from "@/app/api/v1/member/reports/route";
+import { GET as getFamilyRequests } from "@/app/api/v1/member/family-requests/route";
+import { GET as getLinkedMonthStatus } from "@/app/api/v1/member/linked-month-status/route";
+import { GET as getNavValuation } from "@/app/api/v1/nav-valuation/route";
+import { GET as getAuditLogs } from "@/app/api/v1/audit-logs/route";
+import { GET as getFiscalSummary } from "@/app/api/v1/fiscal-summary/route";
 import { getDepositProof } from "@/lib/actions/deposit";
 import { apiErrorResponse } from "@/lib/auth/guards";
 
@@ -65,6 +70,16 @@ export async function GET(req: NextRequest) {
         return getLoan360(req);
       case "member-report":
         return getMemberReport(req);
+      case "family-requests":
+        return getFamilyRequests();
+      case "linked-month-status":
+        return getLinkedMonthStatus(req);
+      case "nav-valuation":
+        return getNavValuation(req);
+      case "audit-logs":
+        return getAuditLogs(req);
+      case "fiscal-summary":
+        return getFiscalSummary(req);
       default:
         return NextResponse.json(
           { success: false, error: `Unknown resource: ${resource || "(none)"}` },

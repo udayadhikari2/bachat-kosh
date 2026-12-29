@@ -12,6 +12,7 @@ import {
   adToBs,
   compareNepaliMonths,
   getCurrentNepaliDate,
+  getNepaliCalendarDays,
   getNepaliMonthRange,
   parseNepaliMonth,
 } from "@/lib/domain/nepali-date";
@@ -227,9 +228,9 @@ export async function syncAllOrganizationRecords(
       }
     }
 
-    // Sync ACTIVE <-> OVERDUE flags safely
+    // Sync ACTIVE <-> OVERDUE flags strictly by Nepal calendar day (full due date grace until 23:59 NPT)
     if (loan.status === "ACTIVE" && (loan.balanceAmount || 0) > 0 && loan.dueDate) {
-      if (new Date(loan.dueDate).getTime() < nowMs) {
+      if (getNepaliCalendarDays(loan.dueDate, new Date(nowMs)) > 0) {
         loanStatusOps.push({
           updateOne: {
             filter: { _id: loan._id },
@@ -239,7 +240,7 @@ export async function syncAllOrganizationRecords(
         loansMarkedOverdue++;
       }
     } else if (loan.status === "OVERDUE" && loan.dueDate) {
-      if (new Date(loan.dueDate).getTime() >= nowMs && (loan.balanceAmount || 0) > 0) {
+      if (getNepaliCalendarDays(loan.dueDate, new Date(nowMs)) <= 0 && (loan.balanceAmount || 0) > 0) {
         loanStatusOps.push({
           updateOne: {
             filter: { _id: loan._id },

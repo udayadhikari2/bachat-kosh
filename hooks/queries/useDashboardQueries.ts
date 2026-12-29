@@ -31,6 +31,15 @@ export const queryKeys = {
   member360: (userId?: string) => ["member-360", userId || "none"] as const,
   loan360: (loanId?: string) => ["loan-360", loanId || "none"] as const,
   memberReport: (month: string, userId?: string) => ["member-report", month, userId || "self"] as const,
+  familyRequests: () => ["family-requests"] as const,
+  linkedMonthStatus: (month: string, userIds: string) =>
+    ["linked-month-status", month, userIds] as const,
+  navValuation: (month: string, orgId?: string) =>
+    ["nav-valuation", month, orgId || "self"] as const,
+  auditLogs: (params: Record<string, string | number | undefined>) =>
+    ["audit-logs", params] as const,
+  fiscalSummary: (fyStartYear: number, orgId?: string) =>
+    ["fiscal-summary", fyStartYear, orgId || "self"] as const,
 };
 
 function dataUrl(
@@ -52,7 +61,9 @@ export function useOverviewQuery(month: string, orgId?: string, enabled = true) 
         (r) => r.data
       ),
     enabled,
-    staleTime: 60 * 1000,
+    staleTime: 30 * 1000,
+    refetchInterval: 45 * 1000,
+    refetchOnWindowFocus: true,
   });
 }
 
@@ -77,7 +88,9 @@ export function useDepositsQuery(
         dataUrl("deposits", params)
       ),
     enabled,
-    staleTime: 60 * 1000,
+    staleTime: 25 * 1000,
+    refetchInterval: 30 * 1000,
+    refetchOnWindowFocus: true,
     placeholderData: (prev) => prev,
   });
 }
@@ -127,7 +140,9 @@ export function useLoansQuery(
         dataUrl("loans", params)
       ),
     enabled,
-    staleTime: 60 * 1000,
+    staleTime: 25 * 1000,
+    refetchInterval: 30 * 1000,
+    refetchOnWindowFocus: true,
     placeholderData: (prev) => prev,
   });
 }
@@ -140,7 +155,9 @@ export function useLedgerQuery(month: string, orgId?: string, enabled = true) {
         (r) => r.data
       ),
     enabled: enabled && Boolean(month),
-    staleTime: 60 * 1000,
+    staleTime: 30 * 1000,
+    refetchInterval: 45 * 1000,
+    refetchOnWindowFocus: true,
   });
 }
 
@@ -261,7 +278,9 @@ export function useMemberDashboardQuery(userId?: string, enabled = true) {
     queryFn: () =>
       apiGet<{ success: true; data: any }>(dataUrl("member", { userId })).then((r) => r.data),
     enabled,
-    staleTime: 60 * 1000,
+    staleTime: 30 * 1000,
+    refetchInterval: 45 * 1000,
+    refetchOnWindowFocus: true,
   });
 }
 
@@ -325,6 +344,72 @@ export function useMemberReportQuery(month: string, userId?: string, enabled = t
   });
 }
 
+export function useFamilyRequestsQuery(enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.familyRequests(),
+    queryFn: () =>
+      apiGet<{ success: true; data: { incoming: any[]; outgoing: any[] } }>(
+        dataUrl("family-requests")
+      ).then((r) => r.data),
+    enabled,
+    staleTime: 30 * 1000,
+  });
+}
+
+export function useLinkedMonthStatusQuery(month: string, userIds: string[], enabled = true) {
+  const joined = [...userIds].sort().join(",");
+  return useQuery({
+    queryKey: queryKeys.linkedMonthStatus(month, joined),
+    queryFn: () =>
+      apiGet<{
+        success: true;
+        data: Record<string, { status: "UNPAID" | "PENDING" | "APPROVED"; amount?: number }>;
+      }>(dataUrl("linked-month-status", { month, userIds: joined })).then((r) => r.data),
+    enabled: enabled && Boolean(month) && userIds.length > 0,
+    staleTime: 15 * 1000,
+  });
+}
+
+export function useNavValuationQuery(month: string, orgId?: string, enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.navValuation(month, orgId),
+    queryFn: () =>
+      apiGet<{ success: true; data: any }>(
+        dataUrl("nav-valuation", { month, orgId })
+      ).then((r) => r.data),
+    enabled: enabled && Boolean(month),
+    staleTime: 60 * 1000,
+  });
+}
+
+export function useAuditLogsQuery(
+  params: { action?: string; page?: number; limit?: number; orgId?: string },
+  enabled = true
+) {
+  return useQuery({
+    queryKey: queryKeys.auditLogs(params),
+    queryFn: () =>
+      apiGet<{ success: true; data: any[]; actions: string[]; pagination: any }>(
+        dataUrl("audit-logs", params)
+      ),
+    enabled,
+    staleTime: 30 * 1000,
+    placeholderData: (prev) => prev,
+  });
+}
+
+export function useFiscalSummaryQuery(fyStartYear: number, orgId?: string, enabled = true) {
+  return useQuery({
+    queryKey: queryKeys.fiscalSummary(fyStartYear, orgId),
+    queryFn: () =>
+      apiGet<{ success: true; data: any }>(
+        dataUrl("fiscal-summary", { fyStartYear, orgId })
+      ).then((r) => r.data),
+    enabled: enabled && fyStartYear > 2000,
+    staleTime: 60 * 1000,
+  });
+}
+
 /**
  * Background-warms the most-used admin tabs shortly after initial mount so
  * even the VERY FIRST click on Deposits, Loans, Ledger, or Members is 0ms instant!
@@ -336,14 +421,14 @@ export function usePrefetchAdminWorkspace(orgId?: string, enabled = false) {
     const monthStr = getCurrentNepaliMonthStr();
     const timer = setTimeout(() => {
       qc.prefetchQuery({
-        queryKey: queryKeys.deposits({ month: monthStr, status: "PENDING", page: 1, limit: 15 }),
+        queryKey: queryKeys.deposits({ month: monthStr, status: "PENDING", page: 1, limit: 30 }),
         queryFn: () =>
-          apiGet(dataUrl("deposits", { month: monthStr, status: "PENDING", page: 1, limit: 15 })),
+          apiGet(dataUrl("deposits", { month: monthStr, status: "PENDING", page: 1, limit: 30 })),
       });
       qc.prefetchQuery({
-        queryKey: queryKeys.loans({ tab: "active", status: "all", page: 1, limit: 20 }),
+        queryKey: queryKeys.loans({ tab: "active", status: "all", page: 1, limit: 30 }),
         queryFn: () =>
-          apiGet(dataUrl("loans", { tab: "active", status: "all", page: 1, limit: 20 })),
+          apiGet(dataUrl("loans", { tab: "active", status: "all", page: 1, limit: 30 })),
       });
       qc.prefetchQuery({
         queryKey: queryKeys.ledger(monthStr),
@@ -371,8 +456,11 @@ export function useInvalidateFinance() {
     qc.invalidateQueries({ queryKey: ["analytics"] });
     qc.invalidateQueries({ queryKey: ["member-dashboard"] });
     qc.invalidateQueries({ queryKey: ["member-report"] });
+    qc.invalidateQueries({ queryKey: ["family-requests"] });
+    qc.invalidateQueries({ queryKey: ["linked-month-status"] });
     qc.invalidateQueries({ queryKey: ["member-360"] });
     qc.invalidateQueries({ queryKey: ["users"] });
     qc.invalidateQueries({ queryKey: ["notifications"] });
+    qc.invalidateQueries({ queryKey: ["nav-valuation"] });
   };
 }

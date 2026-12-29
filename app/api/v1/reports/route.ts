@@ -50,7 +50,9 @@ export async function GET(req: NextRequest) {
       memberDepositTotals,
       memberActiveLoans,
     ] = await Promise.all([
-      Organization.findById(orgObjId).select("name bankDetails config financials").lean(),
+      Organization.findById(orgObjId)
+        .select("name bankDetails config financials publishedAudit")
+        .lean(),
       getAdminDepositStats(organizationId, monthStr),
       getFinancialHealth(organizationId, effParsed.monthName, effParsed.year),
       getBankLedgerFast(organizationId, monthStr),
@@ -61,7 +63,7 @@ export async function GET(req: NextRequest) {
       getLoans({ organizationId, limit: 500 }),
       getLoanHistory({ organizationId, limit: 500 }),
       User.find({ organizationId: orgObjId, role: "USER", isActive: true })
-        .select("name accountNumber profileImage phoneNumber advanceBalance committeeRole")
+        .select("name accountNumber profileImage phoneNumber advanceBalance committeeRole entryNavPaid joinedMonth")
         .sort({ name: 1 })
         .lean(),
       // REAL Member Equity Aggregation (fixes hardcoded Rs. 0 bug!)
@@ -140,7 +142,10 @@ export async function GET(req: NextRequest) {
         profileImage: u.profileImage,
         phoneNumber: u.phoneNumber,
         committeeRole: u.committeeRole || "Sadasya",
-        totalDeposited: dep?.totalDeposited || 0,
+        totalDeposited: (dep?.totalDeposited || 0) + (u.entryNavPaid || 0),
+        monthlyDeposited: dep?.totalDeposited || 0,
+        entryNavPaid: u.entryNavPaid || 0,
+        joinedMonth: u.joinedMonth || "",
         totalFines: dep?.totalFines || 0,
         depositCount: dep?.depositCount || 0,
         advanceBalance: u.advanceBalance || 0,

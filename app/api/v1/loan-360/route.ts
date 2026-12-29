@@ -45,7 +45,7 @@ export async function GET(req: NextRequest) {
         actor.organizationId === loanOrgId);
 
     if (!isSameOrgAdmin) {
-      await requireMemberAccess(loanUserId, { verifyActive: false });
+      await requireMemberAccess(loanUserId, { allowFamilySwitch: true, verifyActive: false });
     }
 
     const [org, audits] = await Promise.all([

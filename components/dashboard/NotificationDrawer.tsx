@@ -1,7 +1,21 @@
 "use client";
 
-import { useEffect } from "react";
-import { X, Bell, Check, CheckCheck, Trash2, Info, AlertTriangle, CheckCircle2, Loader2 } from "lucide-react";
+import { useEffect, useState } from "react";
+import { useRouter } from "next/navigation";
+import {
+  X,
+  Bell,
+  Check,
+  CheckCheck,
+  Trash2,
+  Info,
+  AlertTriangle,
+  CheckCircle2,
+  Loader2,
+  Megaphone,
+  User as UserIcon,
+  ArrowUpRight,
+} from "lucide-react";
 import { formatDistanceToNow } from "date-fns";
 import { useNotificationActions, useNotificationsQuery } from "@/hooks/queries/useDashboardQueries";
 
@@ -13,8 +27,10 @@ interface NotificationDrawerProps {
 }
 
 export default function NotificationDrawer({ isOpen, onClose }: NotificationDrawerProps) {
+  const router = useRouter();
   const { data, isLoading } = useNotificationsQuery(isOpen);
   const { markRead, markAllRead, dismiss } = useNotificationActions();
+  const [filter, setFilter] = useState<"ALL" | "UNREAD" | "PERSONAL" | "BROADCAST">("ALL");
 
   useEffect(() => {
     if (!isOpen) return;
@@ -27,17 +43,32 @@ export default function NotificationDrawer({ isOpen, onClose }: NotificationDraw
 
   if (!isOpen) return null;
 
-  const notifications = data?.data || [];
+  const allNotifications = data?.data || [];
   const unreadCount = data?.unreadCount || 0;
+
+  const notifications = allNotifications.filter((n: any) => {
+    if (filter === "UNREAD") return !n.isRead;
+    if (filter === "PERSONAL") return !n.isBroadcast;
+    if (filter === "BROADCAST") return Boolean(n.isBroadcast);
+    return true;
+  });
 
   const getTypeIcon = (type: string) => {
     switch (type) {
       case "SUCCESS":
-        return <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />;
+        return <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />;
       case "WARNING":
-        return <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400" />;
+        return <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />;
       default:
-        return <Info className="w-4 h-4 text-blue-600 dark:text-blue-400" />;
+        return <Info className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />;
+    }
+  };
+
+  const handleOpenAction = (n: any) => {
+    if (!n.isRead) markRead.mutate(n._id);
+    if (n.actionUrl) {
+      onClose();
+      router.push(n.actionUrl);
     }
   };
 
@@ -57,7 +88,7 @@ export default function NotificationDrawer({ isOpen, onClose }: NotificationDraw
             <Bell className="w-5 h-5 text-emerald-600 dark:text-emerald-400" />
             <h2 className="text-base font-bold text-slate-900 dark:text-white">Notifications</h2>
             {unreadCount > 0 && (
-              <span className="px-2 py-0.5 rounded-full text-xs font-semibold bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300">
+              <span className="px-2 py-0.5 rounded-full text-xs font-semibold bg-emerald-100 text-emerald-700 dark:bg-emerald-500/20 dark:text-emerald-300 tabular-nums">
                 {unreadCount} new
               </span>
             )}
@@ -85,6 +116,31 @@ export default function NotificationDrawer({ isOpen, onClose }: NotificationDraw
           </div>
         </div>
 
+        {/* Filter Pills */}
+        <div className="px-4 py-2.5 border-b border-slate-200 dark:border-slate-800 flex gap-1.5 overflow-x-auto">
+          {(
+            [
+              { id: "ALL", label: "All" },
+              { id: "UNREAD", label: `Unread (${unreadCount})` },
+              { id: "PERSONAL", label: "Personal" },
+              { id: "BROADCAST", label: "Org Notices" },
+            ] as const
+          ).map((f) => (
+            <button
+              key={f.id}
+              type="button"
+              onClick={() => setFilter(f.id)}
+              className={`px-2.5 py-1 rounded-lg text-xs font-semibold whitespace-nowrap cursor-pointer ${
+                filter === f.id
+                  ? "bg-emerald-600 text-white"
+                  : "bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300"
+              }`}
+            >
+              {f.label}
+            </button>
+          ))}
+        </div>
+
         <div className="flex-1 overflow-y-auto p-4 space-y-2.5">
           {isLoading ? (
             <div className="py-16 flex flex-col items-center justify-center text-slate-400">
@@ -98,7 +154,7 @@ export default function NotificationDrawer({ isOpen, onClose }: NotificationDraw
                 You&apos;re all caught up
               </p>
               <p className="text-xs text-slate-400 mt-1">
-                New approvals, loan updates, and notices will appear here.
+                Personal alerts, reminders, and cooperative notices appear here.
               </p>
             </div>
           ) : (
@@ -107,7 +163,7 @@ export default function NotificationDrawer({ isOpen, onClose }: NotificationDraw
                 key={n._id}
                 className={`p-3.5 rounded-xl border transition-colors ${
                   n.isRead
-                    ? "bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 opacity-75"
+                    ? "bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 opacity-80"
                     : "bg-emerald-50/40 dark:bg-emerald-500/5 border-emerald-200 dark:border-emerald-500/30"
                 }`}
               >
@@ -141,14 +197,47 @@ export default function NotificationDrawer({ isOpen, onClose }: NotificationDraw
                     </button>
                   </div>
                 </div>
+
                 <p className="mt-1.5 text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
                   {n.message}
                 </p>
-                <p className="mt-2 text-[11px] text-slate-400">
-                  {n.createdAt
-                    ? formatDistanceToNow(new Date(n.createdAt), { addSuffix: true })
-                    : ""}
-                </p>
+
+                <div className="mt-2.5 flex items-center justify-between gap-2 text-[11px]">
+                  <div className="flex items-center gap-2">
+                    <span
+                      className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md font-semibold ${
+                        n.isBroadcast
+                          ? "bg-indigo-50 text-indigo-700 dark:bg-indigo-500/15 dark:text-indigo-300"
+                          : "bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300"
+                      }`}
+                    >
+                      {n.isBroadcast ? (
+                        <>
+                          <Megaphone className="w-3 h-3" /> Org Notice
+                        </>
+                      ) : (
+                        <>
+                          <UserIcon className="w-3 h-3" /> Personal
+                        </>
+                      )}
+                    </span>
+                    <span className="text-slate-400">
+                      {n.createdAt
+                        ? formatDistanceToNow(new Date(n.createdAt), { addSuffix: true })
+                        : ""}
+                    </span>
+                  </div>
+
+                  {n.actionUrl && (
+                    <button
+                      type="button"
+                      onClick={() => handleOpenAction(n)}
+                      className="inline-flex items-center gap-0.5 font-semibold text-emerald-600 dark:text-emerald-400 hover:underline cursor-pointer"
+                    >
+                      Open <ArrowUpRight className="w-3 h-3" />
+                    </button>
+                  )}
+                </div>
               </div>
             ))
           )}

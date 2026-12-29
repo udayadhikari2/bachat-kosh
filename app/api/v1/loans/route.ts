@@ -17,7 +17,7 @@ export async function GET(req: NextRequest) {
 
     const tab = searchParams.get("tab") || "active";
     const page = Number(searchParams.get("page") || 1);
-    const limit = Number(searchParams.get("limit") || 20);
+    const limit = Number(searchParams.get("limit") || 30);
     const search = searchParams.get("search") || undefined;
     const status = searchParams.get("status") || "all";
     const includeArchived = searchParams.get("includeArchived") === "true";

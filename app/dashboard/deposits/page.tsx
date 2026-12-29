@@ -19,12 +19,20 @@ import {
   SlidersHorizontal,
   Layers,
   FileSpreadsheet,
+  Wallet,
+  AlertTriangle,
+  TrendingUp,
+  Clock,
+  RotateCcw,
 } from "lucide-react";
 import PageHeader from "@/components/dashboard/PageHeader";
 import EditDepositModal from "@/components/dashboard/EditDepositModal";
 import BatchDepositModal from "@/components/dashboard/BatchDepositModal";
+import Member360Drawer from "@/components/dashboard/Member360Drawer";
+import { MemberAvatar } from "@/components/ui/MemberAvatar";
+import { PaginationBar } from "@/components/ui/PaginationBar";
 import { NepaliMonthPicker } from "@/components/ui/NepaliMonthPicker";
-import { StatusBadge, EmptyState, TableSkeleton, formatRs } from "@/components/ui/Primitives";
+import { StatCard, StatusBadge, EmptyState, TableSkeleton, formatRs } from "@/components/ui/Primitives";
 import { ProofViewerModal } from "@/components/ui/ProofViewerModal";
 import { ConfirmPasswordModal } from "@/components/ui/ConfirmPasswordModal";
 import { AppModal } from "@/components/ui/Modal";
@@ -67,6 +75,7 @@ export default function DepositsPage() {
   const [fromDate, setFromDate] = useState<Date | null>(null);
   const [toDate, setToDate] = useState<Date | null>(null);
   const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(30);
 
   const monthStr = month === "all" ? "all" : `${month} ${year}`;
   // Admin sees ALL pending deposits across every month automatically without selecting a month!
@@ -87,7 +96,7 @@ export default function DepositsPage() {
     fromDate: fromIso,
     toDate: toIso,
     page,
-    limit: 15,
+    limit: pageSize,
   });
 
   const hasActiveFilters =
@@ -110,8 +119,9 @@ export default function DepositsPage() {
   const pendingCount = data?.pendingCount || 0;
   const orgConfig = overviewData?.organization?.config;
   const baseline = overviewData?.baseline;
+  const monthStats = overviewData?.stats;
 
-  // Row selection & modals
+  // Row selection & modals (declared BEFORE derived selection helpers to avoid TDZ)
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [processingId, setProcessingId] = useState<string | null>(null);
   const [proofTarget, setProofTarget] = useState<{ id: string | null; url?: string | null }>({
@@ -120,8 +130,30 @@ export default function DepositsPage() {
   const [rejectModal, setRejectModal] = useState<{ ids: string[]; reason: string } | null>(null);
   const [deleteIds, setDeleteIds] = useState<string[] | null>(null);
   const [editDepositTarget, setEditDepositTarget] = useState<any | null>(null);
+  const [member360Id, setMember360Id] = useState<string | null>(null);
   const [batchOpen, setBatchOpen] = useState(false);
   const [exporting, setExporting] = useState(false);
+
+  // Selectable real (non-virtual) deposits on current page & smart post-approval selection sets
+  const selectableDeposits = deposits.filter((d: any) => !d.isVirtual);
+  const allVisibleSelected =
+    selectableDeposits.length > 0 &&
+    selectableDeposits.every((d: any) => selectedIds.has(d._id));
+  const selectedDepositDocs = deposits.filter((d: any) => selectedIds.has(d._id));
+  const approvableSelectedIds = selectedDepositDocs
+    .filter((d: any) => d.status !== "APPROVED")
+    .map((d: any) => d._id);
+  const approvedSelectedCount = selectedDepositDocs.filter(
+    (d: any) => d.status === "APPROVED"
+  ).length;
+
+  const toggleSelectAllVisible = () => {
+    if (allVisibleSelected) {
+      setSelectedIds(new Set());
+    } else {
+      setSelectedIds(new Set(selectableDeposits.map((d: any) => d._id)));
+    }
+  };
 
   // Register deposit modal
   const [registerOpen, setRegisterOpen] = useState(false);
@@ -353,6 +385,57 @@ export default function DepositsPage() {
         }
       />
 
+      {/* Monthly Deposit Collection Summary Cards (Deposit Fines Strictly Separated from Loan Penalties) */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+        <StatCard
+          label={month === "all" ? "Total Savings (All Time)" : `Savings (${monthStr})`}
+          value={formatRs(monthStats?.totalApprovedAmount || 0)}
+          subtext={
+            month === "all"
+              ? `Grand Collection: ${formatRs(monthStats?.grandTotalCollection || 0)}`
+              : `This Month Deposit Cash: ${formatRs(
+                  (monthStats?.totalApprovedAmount || 0) +
+                    (monthStats?.depositFinePaid || 0) +
+                    (monthStats?.totalAdvancedPayment || 0) -
+                    (monthStats?.totalCreditUsed || 0)
+                )} • Till Now: ${formatRs(monthStats?.upto?.totalApprovedAmount || 0)}`
+          }
+          icon={<Wallet className="w-5 h-5" />}
+          tone="emerald"
+        />
+        <StatCard
+          label={month === "all" ? "Deposit Fines (All Time)" : `Deposit Fine (${monthStr})`}
+          value={formatRs(monthStats?.depositFinePaid || 0)}
+          subtext={
+            month === "all"
+              ? `Loan Penalties: ${formatRs(monthStats?.loanPenaltyPaid || 0)} • Combined: ${formatRs(monthStats?.totalDelayedFinePaid || 0)}`
+              : `Loan Penalty (${month}): ${formatRs(monthStats?.loanPenaltyPaid || 0)} • Deposit Fines Till Now: ${formatRs(monthStats?.upto?.depositFinePaid || 0)}`
+          }
+          icon={<AlertTriangle className="w-5 h-5" />}
+          tone="rose"
+        />
+        <StatCard
+          label={month === "all" ? "Advance Inflow (All Time)" : `Advance (${monthStr})`}
+          value={formatRs(monthStats?.totalAdvancedPayment || 0)}
+          subtext={`Credit Used (${month === "all" ? "All" : month}): −${formatRs(
+            monthStats?.totalCreditUsed || 0
+          )}`}
+          icon={<TrendingUp className="w-5 h-5" />}
+          tone="indigo"
+        />
+        <StatCard
+          label="Pending Review Queue"
+          value={String(pendingCount)}
+          subtext={pendingCount > 0 ? "Awaiting admin verification" : "All submissions verified"}
+          icon={<Clock className="w-5 h-5" />}
+          tone="amber"
+          onClick={() => {
+            setStatusTab("PENDING");
+            setPage(1);
+          }}
+        />
+      </div>
+
       {/* Status Filter Tabs & Search */}
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-1.5 p-1 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
@@ -533,26 +616,44 @@ export default function DepositsPage() {
         </div>
       )}
 
-      {/* Bulk Action Bar */}
+      {/* Bulk Action Bar (Disables Approve when all selected are already APPROVED) */}
       {selectedIds.size > 0 && (
         <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 rounded-xl bg-emerald-50 dark:bg-emerald-500/10 border border-emerald-200 dark:border-emerald-500/30">
-          <span className="text-sm font-semibold text-emerald-900 dark:text-emerald-200">
-            {selectedIds.size} selected
-          </span>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => handleApprove(Array.from(selectedIds))}
-              className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold cursor-pointer"
-            >
-              Approve Selected
-            </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-sm font-semibold text-emerald-900 dark:text-emerald-200">
+              {selectedIds.size} selected
+            </span>
+            {approvedSelectedCount > 0 && (
+              <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-100 text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-300">
+                {approvedSelectedCount} already approved
+              </span>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {approvableSelectedIds.length > 0 ? (
+              <button
+                type="button"
+                onClick={() => handleApprove(approvableSelectedIds)}
+                className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold cursor-pointer"
+              >
+                Approve ({approvableSelectedIds.length})
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled
+                title="Selected deposits are already approved"
+                className="px-3 py-1.5 rounded-lg bg-slate-200 dark:bg-slate-800 text-slate-500 dark:text-slate-400 text-xs font-semibold cursor-not-allowed"
+              >
+                Already Approved ✓
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setRejectModal({ ids: Array.from(selectedIds), reason: "" })}
               className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold cursor-pointer"
             >
-              Reject Selected
+              {approvableSelectedIds.length === 0 ? "Revert / Reject" : "Reject Selected"}
             </button>
             {isPrimaryAdmin && (
               <button
@@ -563,6 +664,13 @@ export default function DepositsPage() {
                 Delete Selected
               </button>
             )}
+            <button
+              type="button"
+              onClick={() => setSelectedIds(new Set())}
+              className="px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 text-xs font-semibold text-slate-600 dark:text-slate-300 hover:bg-white dark:hover:bg-slate-900 cursor-pointer"
+            >
+              Clear
+            </button>
           </div>
         </div>
       )}
@@ -578,6 +686,30 @@ export default function DepositsPage() {
           />
         ) : (
           <>
+            {/* Mobile Select-All Bar */}
+            {statusTab !== "NOT_DEPOSITED" && selectableDeposits.length > 0 && (
+              <div className="md:hidden px-4 py-2.5 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 flex items-center justify-between text-xs">
+                <label className="inline-flex items-center gap-2 font-semibold text-slate-700 dark:text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={allVisibleSelected}
+                    onChange={toggleSelectAllVisible}
+                    className="rounded border-slate-300 text-emerald-600"
+                  />
+                  Select All ({selectableDeposits.length})
+                </label>
+                {selectedIds.size > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setSelectedIds(new Set())}
+                    className="text-rose-600 font-semibold cursor-pointer"
+                  >
+                    Clear ({selectedIds.size})
+                  </button>
+                )}
+              </div>
+            )}
+
             {/* Mobile Responsive Deposit Cards */}
             <div className={`md:hidden divide-y divide-slate-200 dark:divide-slate-800 ${isFetching ? "opacity-75" : ""}`}>
               {deposits.map((dep: any) => {
@@ -586,14 +718,35 @@ export default function DepositsPage() {
                 return (
                   <div key={dep._id} className="p-4 space-y-2.5">
                     <div className="flex items-start justify-between gap-2">
-                      <div>
-                        <p className="font-semibold text-sm text-slate-900 dark:text-white">
-                          {dep.userId?.name || "Unknown"}
-                        </p>
-                        <p className="text-xs text-slate-500">
-                          #{dep.userId?.accountNumber || "N/A"} • {dep.month} •{" "}
-                          {(dep.depositType || "MONTHLY").replace("_", " ")}
-                        </p>
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        {!isVirtual && statusTab !== "NOT_DEPOSITED" && (
+                          <input
+                            type="checkbox"
+                            checked={selectedIds.has(dep._id)}
+                            onChange={() => toggleSelect(dep._id)}
+                            aria-label={`Select ${dep.userId?.name || "deposit"}`}
+                            className="rounded border-slate-300 text-emerald-600 shrink-0"
+                          />
+                        )}
+                        <MemberAvatar
+                          src={dep.userId?.profileImage}
+                          name={dep.userId?.name}
+                          accountNumber={dep.userId?.accountNumber}
+                          size="md"
+                        />
+                        <div className="min-w-0">
+                          <button
+                            type="button"
+                            onClick={() => dep.userId?._id && setMember360Id(dep.userId._id)}
+                            className="text-left font-semibold text-sm text-slate-900 dark:text-white hover:text-emerald-600 dark:hover:text-emerald-400 truncate block cursor-pointer"
+                          >
+                            {dep.userId?.name || "Unknown"}
+                          </button>
+                          <p className="text-xs text-slate-500 truncate">
+                            #{dep.userId?.accountNumber || "N/A"} • {dep.month} •{" "}
+                            {(dep.depositType || "MONTHLY").replace("_", " ")}
+                          </p>
+                        </div>
                       </div>
                       <StatusBadge status={isVirtual ? "UNPAID" : dep.status} />
                     </div>
@@ -629,6 +782,26 @@ export default function DepositsPage() {
                           className="px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-semibold cursor-pointer"
                         >
                           Edit
+                        </button>
+                      )}
+                      {!isVirtual && dep.status === "APPROVED" && (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => setRejectModal({ ids: [dep._id], reason: "" })}
+                          className="px-2.5 py-1 rounded-lg border border-amber-300 dark:border-amber-500/40 bg-amber-50 dark:bg-amber-500/10 text-amber-800 dark:text-amber-300 text-xs font-semibold cursor-pointer"
+                        >
+                          Revert / Reject
+                        </button>
+                      )}
+                      {!isVirtual && dep.status === "REJECTED" && (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => handleApprove([dep._id])}
+                          className="px-2.5 py-1 rounded-lg bg-emerald-600 text-white text-xs font-semibold cursor-pointer"
+                        >
+                          Re-Approve
                         </button>
                       )}
                       {!isVirtual && dep.status === "PENDING" && (
@@ -675,7 +848,19 @@ export default function DepositsPage() {
             <table className="w-full text-left border-collapse">
               <thead>
                 <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/40 text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
-                  {statusTab !== "NOT_DEPOSITED" && <th className="px-4 py-3 w-10" />}
+                  {statusTab !== "NOT_DEPOSITED" && (
+                    <th className="px-4 py-3 w-10">
+                      <input
+                        type="checkbox"
+                        checked={allVisibleSelected}
+                        onChange={toggleSelectAllVisible}
+                        disabled={selectableDeposits.length === 0}
+                        aria-label="Select all deposits on this page"
+                        title="Select All"
+                        className="rounded border-slate-300 text-emerald-600 focus:ring-emerald-500 cursor-pointer disabled:opacity-40"
+                      />
+                    </th>
+                  )}
                   <th className="px-4 py-3">Member</th>
                   <th className="px-4 py-3">Month / Date</th>
                   <th className="px-4 py-3">Type</th>
@@ -708,12 +893,27 @@ export default function DepositsPage() {
                         </td>
                       )}
                       <td className="px-4 py-3">
-                        <p className="font-semibold text-slate-900 dark:text-white">
-                          {dep.userId?.name || "Unknown"}
-                        </p>
-                        <p className="text-xs text-slate-500 dark:text-slate-400">
-                          #{dep.userId?.accountNumber || "N/A"}
-                        </p>
+                        <div className="flex items-center gap-3 min-w-0">
+                          <MemberAvatar
+                            src={dep.userId?.profileImage}
+                            name={dep.userId?.name}
+                            accountNumber={dep.userId?.accountNumber}
+                            size="md"
+                          />
+                          <div className="min-w-0">
+                            <button
+                              type="button"
+                              onClick={() => dep.userId?._id && setMember360Id(dep.userId._id)}
+                              title="View Member 360° Profile"
+                              className="text-left font-semibold text-slate-900 dark:text-white hover:text-emerald-600 dark:hover:text-emerald-400 transition-colors truncate block cursor-pointer"
+                            >
+                              {dep.userId?.name || "Unknown"}
+                            </button>
+                            <p className="text-xs text-slate-500 dark:text-slate-400">
+                              #{dep.userId?.accountNumber || "N/A"}
+                            </p>
+                          </div>
+                        </div>
                       </td>
                       <td className="px-4 py-3">
                         <span className="inline-block px-2 py-0.5 rounded-md bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-xs font-semibold">
@@ -768,6 +968,30 @@ export default function DepositsPage() {
                               className="p-1.5 rounded-lg text-slate-500 hover:text-blue-600 hover:bg-blue-50 dark:hover:bg-blue-500/10 cursor-pointer"
                             >
                               <Eye className="w-4 h-4" />
+                            </button>
+                          )}
+                          {!isVirtual && dep.status === "APPROVED" && (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => setRejectModal({ ids: [dep._id], reason: "" })}
+                              aria-label="Revert or reject approved deposit"
+                              title="Already Approved — Click to Revert / Reject"
+                              className="p-1.5 rounded-lg text-amber-600 hover:bg-amber-50 dark:hover:bg-amber-500/15 cursor-pointer disabled:opacity-50"
+                            >
+                              <RotateCcw className="w-4 h-4" />
+                            </button>
+                          )}
+                          {!isVirtual && dep.status === "REJECTED" && (
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => handleApprove([dep._id])}
+                              aria-label="Re-approve rejected deposit"
+                              title="Re-Approve"
+                              className="p-1.5 rounded-lg text-emerald-600 hover:bg-emerald-50 dark:hover:bg-emerald-500/15 cursor-pointer disabled:opacity-50"
+                            >
+                              <Check className="w-4 h-4" />
                             </button>
                           )}
                           {!isVirtual && dep.status === "PENDING" && (
@@ -845,32 +1069,15 @@ export default function DepositsPage() {
         )}
 
         {/* Pagination */}
-        {pagination && pagination.pages > 1 && (
-          <div className="px-4 py-3 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between text-xs text-slate-600 dark:text-slate-400">
-            <span>
-              Page {pagination.currentPage} of {pagination.pages} ({pagination.total} records)
-            </span>
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                disabled={page <= 1}
-                onClick={() => setPage((p) => Math.max(1, p - 1))}
-                aria-label="Previous page"
-                className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 disabled:opacity-40 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-              >
-                <ChevronLeft className="w-4 h-4" />
-              </button>
-              <button
-                type="button"
-                disabled={page >= pagination.pages}
-                onClick={() => setPage((p) => p + 1)}
-                aria-label="Next page"
-                className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 disabled:opacity-40 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-              >
-                <ChevronRight className="w-4 h-4" />
-              </button>
-            </div>
-          </div>
+        {pagination && pagination.total > 0 && (
+          <PaginationBar
+            currentPage={pagination.currentPage}
+            totalPages={pagination.pages}
+            totalItems={pagination.total}
+            pageSize={pageSize}
+            onPageChange={setPage}
+            onPageSizeChange={setPageSize}
+          />
         )}
       </div>
 
@@ -1095,6 +1302,13 @@ export default function DepositsPage() {
         title="Delete Deposit Record(s)"
         description={`Deleting ${deleteIds?.length || 0} deposit(s) will reverse approved member credit balances and recalculate the Bank Ledger.`}
         confirmLabel="Verify & Delete"
+      />
+      <Member360Drawer
+        userId={member360Id}
+        allMembers={members}
+        isPrimaryAdmin={isPrimaryAdmin}
+        onClose={() => setMember360Id(null)}
+        onSelectMember={(id) => setMember360Id(id)}
       />
     </div>
   );

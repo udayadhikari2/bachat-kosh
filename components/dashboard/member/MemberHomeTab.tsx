@@ -1,6 +1,6 @@
 "use client";
 
-import { memo, useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import Link from "next/link";
 import {
   Wallet,
@@ -9,14 +9,16 @@ import {
   TrendingUp,
   AlertTriangle,
   Plus,
-  Clock,
-  ArrowRight,
   FileBarChart,
-  FileText,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  History,
 } from "lucide-react";
-import { StatCard, StatusBadge, formatRs } from "@/components/ui/Primitives";
-import { MemberSavingsChart } from "@/components/analytics/DashboardCharts";
+import { StatusBadge, formatRs } from "@/components/ui/Primitives";
+import { MemberPortfolioChart, MemberSavingsChart } from "@/components/analytics/DashboardCharts";
+import MemberDashboardSlides from "@/components/dashboard/member/MemberDashboardSlides";
+import MemberLoan360Summary from "@/components/dashboard/member/MemberLoan360Summary";
 import Loan360Drawer from "@/components/dashboard/Loan360Drawer";
 import {
   formatNepaliDate,
@@ -24,34 +26,6 @@ import {
   getUnpaidNepaliMonths,
 } from "@/lib/domain/nepali-date";
 import { calculateLoanStats } from "@/lib/domain/loan-math";
-
-const LoanCountdownBadge = memo(function LoanCountdownBadge({ dueDate }: { dueDate: string }) {
-  const [now, setNow] = useState(() => Date.now());
-
-  useEffect(() => {
-    const id = setInterval(() => setNow(Date.now()), 60 * 1000);
-    return () => clearInterval(id);
-  }, []);
-
-  const diffMs = new Date(dueDate).getTime() - now;
-  const days = Math.ceil(diffMs / (1000 * 60 * 60 * 24));
-
-  if (days < 0) {
-    return (
-      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-semibold bg-rose-50 text-rose-700 dark:bg-rose-500/15 dark:text-rose-300">
-        <Clock className="w-3.5 h-3.5" />
-        Overdue by {Math.abs(days)}d
-      </span>
-    );
-  }
-
-  return (
-    <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300">
-      <Clock className="w-3.5 h-3.5" />
-      {days}d left
-    </span>
-  );
-});
 
 export default function MemberHomeTab({
   memberData,
@@ -69,6 +43,8 @@ export default function MemberHomeTab({
   const loans = memberData?.loans || [];
 
   const [loan360Id, setLoan360Id] = useState<string | null>(null);
+  const [chartSlide, setChartSlide] = useState<0 | 1>(0);
+  const [chartTouchStartX, setChartTouchStartX] = useState<number | null>(null);
   const currentMonthStr = useMemo(() => getCurrentNepaliMonthStr(), []);
 
   const unpaidMonths = useMemo(() => {
@@ -85,9 +61,10 @@ export default function MemberHomeTab({
       organization?.financials?.initialOpeningMonth,
       organization?.financials?.initialOpeningYear,
       paidOrPending,
-      currentMonthStr
+      currentMonthStr,
+      user?.joinedMonth
     );
-  }, [timeline, organization, currentMonthStr]);
+  }, [timeline, organization, currentMonthStr, user?.joinedMonth]);
 
   const activeLoan = useMemo(
     () => loans.find((l: any) => l.status === "ACTIVE" || l.status === "OVERDUE") || null,
@@ -106,11 +83,11 @@ export default function MemberHomeTab({
   );
 
   return (
-    <div className="space-y-6">
-      {/* Professional Member Hero Banner */}
-      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 sm:p-6 shadow-xs flex flex-col md:flex-row md:items-center justify-between gap-4">
-        <div className="flex items-center gap-4 min-w-0">
-          <div className="w-14 h-14 rounded-2xl bg-emerald-100 dark:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 font-extrabold text-xl flex items-center justify-center overflow-hidden shrink-0 border border-emerald-200 dark:border-emerald-500/30">
+    <div className="space-y-4 sm:space-y-5">
+      {/* Compact Member Welcome Header */}
+      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="w-11 h-11 sm:w-12 sm:h-12 rounded-2xl bg-emerald-100 dark:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 font-extrabold text-lg flex items-center justify-center overflow-hidden shrink-0 border border-emerald-200 dark:border-emerald-500/30">
             {user?.profileImage ? (
               // eslint-disable-next-line @next/next/no-img-element
               <img src={user.profileImage} alt={user.name} className="w-full h-full object-cover" />
@@ -119,267 +96,293 @@ export default function MemberHomeTab({
             )}
           </div>
           <div className="min-w-0">
-            <p className="text-xs font-semibold uppercase tracking-wider text-emerald-600 dark:text-emerald-400 truncate">
+            <p className="text-[11px] font-semibold uppercase tracking-wider text-emerald-600 dark:text-emerald-400 truncate">
               {organization?.name || "Member Account"} • #{user?.accountNumber || "—"}
             </p>
-            <h1 className="text-xl sm:text-2xl font-extrabold text-slate-900 dark:text-white mt-0.5 truncate">
+            <h1 className="text-lg sm:text-xl font-extrabold text-slate-900 dark:text-white leading-tight truncate">
               Welcome, {user?.nickname || user?.name?.split(" ")[0] || "Member"}
             </h1>
-            <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mt-0.5">
-              Current Nepali Period: <strong className="text-slate-700 dark:text-slate-200">{currentMonthStr}</strong>
+            <p className="text-[11px] sm:text-xs text-slate-500 dark:text-slate-400">
+              Period: <strong className="text-slate-700 dark:text-slate-200">{currentMonthStr}</strong>
             </p>
           </div>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
+        <div className="grid grid-cols-2 sm:flex items-center gap-2 shrink-0">
           <Link
             href="/dashboard?tab=reports"
-            className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs sm:text-sm font-semibold transition-colors"
+            className="inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold transition-colors"
           >
-            <FileBarChart className="w-4 h-4 text-emerald-600" />
-            Audited Report
+            <FileBarChart className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+            Audited PDF
           </Link>
           <button
             type="button"
             onClick={() => onOpenDeposit(unpaidMonths[0] || currentMonthStr)}
-            className="inline-flex items-center justify-center gap-2 px-4 sm:px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs sm:text-sm font-semibold shadow-xs transition-colors cursor-pointer"
+            className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold shadow-xs transition-colors cursor-pointer"
           >
-            <Plus className="w-4 h-4" />
-            Upload Monthly Deposit
+            <Plus className="w-3.5 h-3.5 shrink-0" />
+            Deposit Now
           </button>
         </div>
       </div>
 
-      {/* Interactive Unpaid Months Quick-Pay Strip OR Up-To-Date Badge */}
+      {/* Primary Swipeable 4-Slide Deck (Replaces Bulky Stacked KPI Cards on Mobile!) */}
+      <MemberDashboardSlides
+        stats={stats}
+        orgStats={orgStats}
+        activeLoan={activeLoan}
+        activeLoanStats={activeLoanStats}
+        unpaidCount={unpaidMonths.length}
+        currentMonthStr={currentMonthStr}
+        onOpenDeposit={() => onOpenDeposit(unpaidMonths[0] || currentMonthStr)}
+        onOpenLoan360={(id) => setLoan360Id(id)}
+      />
+
+      {/* Slim Unpaid Months Quick-Pay Bar OR Up-To-Date Pill */}
       {unpaidMonths.length > 0 ? (
-        <div className="p-4 rounded-2xl border border-amber-200 dark:border-amber-500/30 bg-amber-50/70 dark:bg-amber-500/10 space-y-3">
-          <div className="flex items-start gap-3">
-            <AlertTriangle className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
-            <div>
-              <p className="text-sm font-bold text-slate-900 dark:text-white">
-                {unpaidMonths.length} Monthly Deposit{unpaidMonths.length > 1 ? "s" : ""} Due
-              </p>
-              <p className="text-xs text-slate-600 dark:text-slate-300 mt-0.5">
-                Tap any month below to upload your deposit slip immediately (you can also bundle
-                linked family accounts in the same receipt).
-              </p>
-            </div>
+        <div className="px-3.5 py-3 rounded-2xl border border-amber-200 dark:border-amber-500/30 bg-amber-50/70 dark:bg-amber-500/10 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+            <p className="text-xs font-bold text-slate-900 dark:text-white truncate">
+              {unpaidMonths.length} Monthly Deposit{unpaidMonths.length > 1 ? "s" : ""} Due
+            </p>
           </div>
-          <div className="flex flex-wrap gap-2">
+          <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
             {unpaidMonths.slice(0, 6).map((m) => (
               <button
                 key={m}
                 type="button"
                 onClick={() => onOpenDeposit(m)}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold shadow-2xs cursor-pointer transition-colors"
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-semibold whitespace-nowrap shadow-2xs cursor-pointer transition-colors shrink-0"
               >
-                <Plus className="w-3.5 h-3.5" />
-                Pay {m}
+                <Plus className="w-3 h-3" />
+                {m}
               </button>
             ))}
           </div>
         </div>
       ) : (
-        <div className="px-4 py-3 rounded-2xl border border-emerald-200 dark:border-emerald-500/30 bg-emerald-50/60 dark:bg-emerald-500/10 flex items-center justify-between gap-3 text-xs">
-          <span className="flex items-center gap-2 font-semibold text-emerald-800 dark:text-emerald-200">
+        <div className="px-3.5 py-2.5 rounded-2xl border border-emerald-200 dark:border-emerald-500/30 bg-emerald-50/60 dark:bg-emerald-500/10 flex items-center justify-between gap-2 text-xs">
+          <span className="flex items-center gap-2 font-semibold text-emerald-800 dark:text-emerald-200 truncate">
             <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-            All monthly deposits up to {currentMonthStr} are submitted or verified!
+            <span className="truncate">Deposits up to {currentMonthStr} are up to date</span>
           </span>
           <button
             type="button"
             onClick={() => onOpenDeposit(currentMonthStr)}
-            className="text-emerald-700 dark:text-emerald-300 font-semibold hover:underline cursor-pointer shrink-0"
+            className="text-emerald-700 dark:text-emerald-300 font-semibold hover:underline cursor-pointer shrink-0 text-[11px]"
           >
-            Top Up Advance
+            Top Up
           </button>
         </div>
       )}
 
-      {/* Personal & Cooperative KPI Cards */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <StatCard
-          label="My Total Savings"
-          value={formatRs(stats?.totalDeposits)}
-          subtext="Verified monthly deposits"
-          icon={<Wallet className="w-5 h-5" />}
-          tone="emerald"
+      {/* Desktop-Only Compact KPI Bar (Hidden on Mobile to Keep Mobile Clutter-Free) */}
+      <div className="hidden lg:grid lg:grid-cols-4 gap-3.5">
+        <div className="p-3.5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center gap-3">
+          <div className="w-9 h-9 rounded-xl bg-emerald-50 dark:bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
+            <Wallet className="w-4 h-4" />
+          </div>
+          <div className="min-w-0">
+            <p className="text-[11px] font-medium text-slate-500 truncate">My Total Savings</p>
+            <p className="text-base font-extrabold tabular-nums text-slate-900 dark:text-white truncate">
+              {formatRs(stats?.totalDeposits)}
+            </p>
+          </div>
+        </div>
+        <div className="p-3.5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center gap-3">
+          <div className="w-9 h-9 rounded-xl bg-indigo-50 dark:bg-indigo-500/15 text-indigo-600 dark:text-indigo-400 flex items-center justify-center shrink-0">
+            <TrendingUp className="w-4 h-4" />
+          </div>
+          <div className="min-w-0">
+            <p className="text-[11px] font-medium text-slate-500 truncate">Advance Wallet</p>
+            <p className="text-base font-extrabold tabular-nums text-slate-900 dark:text-white truncate">
+              {formatRs(stats?.currentAdvanceBalance)}
+            </p>
+          </div>
+        </div>
+        <div className="p-3.5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center gap-3">
+          <div className="w-9 h-9 rounded-xl bg-blue-50 dark:bg-blue-500/15 text-blue-600 dark:text-blue-400 flex items-center justify-center shrink-0">
+            <Landmark className="w-4 h-4" />
+          </div>
+          <div className="min-w-0">
+            <p className="text-[11px] font-medium text-slate-500 truncate">My Share (NAV)</p>
+            <p className="text-base font-extrabold tabular-nums text-slate-900 dark:text-white truncate">
+              {formatRs(orgStats?.perMemberNetAssets)}
+            </p>
+          </div>
+        </div>
+        <div className="p-3.5 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex items-center gap-3">
+          <div className="w-9 h-9 rounded-xl bg-amber-50 dark:bg-amber-500/15 text-amber-600 dark:text-amber-400 flex items-center justify-center shrink-0">
+            <HandCoins className="w-4 h-4" />
+          </div>
+          <div className="min-w-0">
+            <p className="text-[11px] font-medium text-slate-500 truncate">Cooperative Fund</p>
+            <p className="text-base font-extrabold tabular-nums text-slate-900 dark:text-white truncate">
+              {formatRs(orgStats?.totalCollection)}
+            </p>
+          </div>
+        </div>
+      </div>
+
+      {/* Active Loan Full 360° Summary with Live Renewal Countdown OR Past Loans Shortcut */}
+      {activeLoan && activeLoanStats ? (
+        <MemberLoan360Summary
+          loan={activeLoan}
+          stats={activeLoanStats}
+          allLoans={loans}
+          onOpenLoan360={(id) => setLoan360Id(id)}
         />
-        <StatCard
-          label="Advance Credit Wallet"
-          value={formatRs(stats?.currentAdvanceBalance)}
-          subtext="Available for deposits or loans"
-          icon={<TrendingUp className="w-5 h-5" />}
-          tone="indigo"
-        />
-        <StatCard
-          label="My Share Value (NAV)"
-          value={formatRs(orgStats?.perMemberNetAssets)}
-          subtext="Estimated per-member equity"
-          icon={<Landmark className="w-5 h-5" />}
-          tone="blue"
-        />
-        <StatCard
-          label="Cooperative Fund Size"
-          value={formatRs(orgStats?.totalCollection)}
-          subtext={`Bank Cash: ${formatRs(orgStats?.closingBalance)}`}
-          icon={<HandCoins className="w-5 h-5" />}
-          tone="amber"
+      ) : loans.length > 0 ? (
+        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 shadow-xs flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-9 h-9 rounded-xl bg-emerald-50 dark:bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
+              <History className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <p className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white truncate">
+                Past Loan History ({loans.length})
+              </p>
+              <p className="text-[11px] text-slate-500 truncate">
+                Latest: {formatRs(loans[0].principalAmount)} ({loans[0].status})
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setLoan360Id(loans[0]._id)}
+            className="px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold text-emerald-600 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-500/10 shrink-0 cursor-pointer"
+          >
+            View 360°
+          </button>
+        </div>
+      ) : null}
+
+      {/* Visual Analytics: Single Swipeable Slide Card on Mobile, 2-Col Grid on Desktop */}
+      <div
+        className="lg:hidden space-y-2"
+        onTouchStart={(e) => setChartTouchStartX(e.touches[0]?.clientX ?? null)}
+        onTouchEnd={(e) => {
+          if (chartTouchStartX === null) return;
+          const delta = (e.changedTouches[0]?.clientX ?? chartTouchStartX) - chartTouchStartX;
+          if (Math.abs(delta) > 45) setChartSlide((s) => (s === 0 ? 1 : 0));
+          setChartTouchStartX(null);
+        }}
+      >
+        <div className="flex items-center justify-between gap-2 px-1">
+          <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-slate-100 dark:bg-slate-800/80">
+            <button
+              type="button"
+              onClick={() => setChartSlide(0)}
+              className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold transition-colors cursor-pointer ${
+                chartSlide === 0
+                  ? "bg-white dark:bg-slate-900 text-emerald-700 dark:text-emerald-300 shadow-2xs"
+                  : "text-slate-600 dark:text-slate-400"
+              }`}
+            >
+              Savings Trend
+            </button>
+            <button
+              type="button"
+              onClick={() => setChartSlide(1)}
+              className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold transition-colors cursor-pointer ${
+                chartSlide === 1
+                  ? "bg-white dark:bg-slate-900 text-emerald-700 dark:text-emerald-300 shadow-2xs"
+                  : "text-slate-600 dark:text-slate-400"
+              }`}
+            >
+              Portfolio Mix
+            </button>
+          </div>
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              aria-label="Previous chart"
+              onClick={() => setChartSlide((s) => (s === 0 ? 1 : 0))}
+              className="p-1 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 cursor-pointer"
+            >
+              <ChevronLeft className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              aria-label="Next chart"
+              onClick={() => setChartSlide((s) => (s === 0 ? 1 : 0))}
+              className="p-1 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 cursor-pointer"
+            >
+              <ChevronRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+
+        {chartSlide === 0 ? (
+          <MemberSavingsChart timeline={timeline} />
+        ) : (
+          <MemberPortfolioChart
+            totalSavings={stats?.totalDeposits || 0}
+            advanceBalance={stats?.currentAdvanceBalance || 0}
+            shareNav={orgStats?.perMemberNetAssets || 0}
+            activeLoanOutstanding={activeLoanStats?.outstandingAmount || 0}
+          />
+        )}
+      </div>
+
+      <div className="hidden lg:grid lg:grid-cols-2 gap-5">
+        <MemberSavingsChart timeline={timeline} />
+        <MemberPortfolioChart
+          totalSavings={stats?.totalDeposits || 0}
+          advanceBalance={stats?.currentAdvanceBalance || 0}
+          shareNav={orgStats?.perMemberNetAssets || 0}
+          activeLoanOutstanding={activeLoanStats?.outstandingAmount || 0}
         />
       </div>
 
-      {/* Active Loan Tracker with Direct 360° Statement Access */}
-      {activeLoan && activeLoanStats && (
-        <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 sm:p-6 shadow-xs space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h2 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
-                <HandCoins className="w-4 h-4 text-emerald-600" />
-                Active Loan Summary
-              </h2>
-              <p className="text-xs text-slate-500 mt-0.5">
-                Activated {formatNepaliDate(activeLoan.activatedAt)} • Due{" "}
-                {formatNepaliDate(activeLoan.dueDate)}
-              </p>
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              {activeLoan.dueDate && <LoanCountdownBadge dueDate={activeLoan.dueDate} />}
-              <button
-                type="button"
-                onClick={() => setLoan360Id(activeLoan._id)}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
-              >
-                <FileText className="w-3.5 h-3.5 text-emerald-600" />
-                360° Statement
-              </button>
-              <Link
-                href="/dashboard?tab=loans"
-                className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-600 dark:text-emerald-400 hover:underline"
-              >
-                Manage <ArrowRight className="w-3.5 h-3.5" />
-              </Link>
-            </div>
-          </div>
-
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-            <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-              <p className="text-xs text-slate-500">Principal Remaining</p>
-              <p className="text-base font-bold tabular-nums mt-0.5">
-                {formatRs(activeLoanStats.principalOutstanding)}
-              </p>
-            </div>
-            <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-              <p className="text-xs text-slate-500">Accrued Interest</p>
-              <p className="text-base font-bold tabular-nums mt-0.5 text-blue-600 dark:text-blue-400">
-                {formatRs(activeLoanStats.unpaidBaseInterest)}
-              </p>
-            </div>
-            <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-              <p className="text-xs text-slate-500">Penalty &amp; Fees</p>
-              <p className="text-base font-bold tabular-nums mt-0.5 text-rose-600 dark:text-rose-400">
-                {formatRs(
-                  activeLoanStats.unpaidPenaltyInterest +
-                    activeLoanStats.unpaidSC +
-                    activeLoanStats.unpaidRenewal
-                )}
-              </p>
-            </div>
-            <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-500/10 border border-emerald-200 dark:border-emerald-500/30">
-              <p className="text-xs font-semibold text-emerald-700 dark:text-emerald-300">
-                Total Payoff Today
-              </p>
-              <p className="text-base font-extrabold tabular-nums mt-0.5 text-emerald-800 dark:text-emerald-200">
-                {formatRs(activeLoanStats.outstandingAmount)}
-              </p>
-            </div>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div className="space-y-1">
-              <div className="flex items-center justify-between text-xs text-slate-500">
-                <span>Principal Repaid</span>
-                <span className="font-semibold tabular-nums">
-                  {activeLoanStats.principalPaidPercent}%
-                </span>
-              </div>
-              <div className="h-2 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
-                <div
-                  className="h-full rounded-full bg-emerald-500 transition-all"
-                  style={{ width: `${activeLoanStats.principalPaidPercent}%` }}
-                />
-              </div>
-            </div>
-            <div className="space-y-1">
-              <div className="flex items-center justify-between text-xs text-slate-500">
-                <span>
-                  Term Elapsed ({activeLoanStats.termElapsedDays}/{activeLoanStats.termTotalDays}d)
-                </span>
-                <span className="font-semibold tabular-nums">
-                  {activeLoanStats.termProgressPercent}%
-                </span>
-              </div>
-              <div className="h-2 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
-                <div
-                  className={`h-full rounded-full transition-all ${
-                    activeLoanStats.isOverdue ? "bg-rose-500" : "bg-blue-500"
-                  }`}
-                  style={{ width: `${activeLoanStats.termProgressPercent}%` }}
-                />
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Savings Trend + Recent Activity 2-Column Responsive Grid */}
-      <div className="grid grid-cols-1 lg:grid-cols-5 gap-6">
-        <div className="lg:col-span-2">
-          <MemberSavingsChart timeline={timeline} />
+      {/* Compact Recent Activity */}
+      <div className="rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xs overflow-hidden">
+        <div className="px-4 sm:px-5 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+          <h2 className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white">
+            Recent Activity
+          </h2>
+          <Link
+            href="/dashboard?tab=deposit"
+            className="text-xs font-semibold text-emerald-600 dark:text-emerald-400 hover:underline"
+          >
+            View All
+          </Link>
         </div>
 
-        <div className="lg:col-span-3 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-xs overflow-hidden">
-          <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
-            <h2 className="text-sm font-bold text-slate-900 dark:text-white">Recent Activity</h2>
-            <Link
-              href="/dashboard?tab=deposit"
-              className="text-xs font-semibold text-emerald-600 dark:text-emerald-400 hover:underline"
-            >
-              View All Deposits
-            </Link>
-          </div>
-
-          <div className="divide-y divide-slate-200 dark:divide-slate-800">
-            {timeline.length === 0 ? (
-              <p className="px-5 py-8 text-center text-xs text-slate-500">
-                No recent transactions yet.
-              </p>
-            ) : (
-              timeline.slice(0, 6).map((item: any) => (
-                <div
-                  key={`${item.type}-${item.id}`}
-                  className="px-5 py-3 flex items-center justify-between gap-3 text-sm"
-                >
-                  <div className="min-w-0">
-                    <p className="font-semibold text-slate-900 dark:text-white truncate text-xs sm:text-sm">
-                      {item.title}
-                      {item.month ? ` • ${item.month}` : ""}
-                    </p>
-                    <p className="text-xs text-slate-500 truncate">
-                      {formatNepaliDate(item.date)}
-                      {item.details ? ` — ${item.details}` : ""}
-                    </p>
-                  </div>
-                  <div className="flex items-center gap-2.5 shrink-0">
-                    {item.amount > 0 && (
-                      <span className="font-bold tabular-nums text-xs sm:text-sm text-slate-900 dark:text-white">
-                        {formatRs(item.amount)}
-                      </span>
-                    )}
-                    <StatusBadge status={item.status} />
-                  </div>
+        <div className="divide-y divide-slate-200 dark:divide-slate-800">
+          {timeline.length === 0 ? (
+            <p className="px-4 py-6 text-center text-xs text-slate-500">
+              No recent transactions yet.
+            </p>
+          ) : (
+            timeline.slice(0, 5).map((item: any) => (
+              <div
+                key={`${item.type}-${item.id}`}
+                className="px-4 sm:px-5 py-2.5 flex items-center justify-between gap-3 text-xs sm:text-sm"
+              >
+                <div className="min-w-0">
+                  <p className="font-semibold text-slate-900 dark:text-white truncate text-xs">
+                    {item.title}
+                    {item.month ? ` • ${item.month}` : ""}
+                  </p>
+                  <p className="text-[11px] text-slate-500 truncate">
+                    {formatNepaliDate(item.date)}
+                    {item.details ? ` — ${item.details}` : ""}
+                  </p>
                 </div>
-              ))
-            )}
-          </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  {item.amount > 0 && (
+                    <span className="font-bold tabular-nums text-xs text-slate-900 dark:text-white">
+                      {formatRs(item.amount)}
+                    </span>
+                  )}
+                  <StatusBadge status={item.status} />
+                </div>
+              </div>
+            ))
+          )}
         </div>
       </div>
 

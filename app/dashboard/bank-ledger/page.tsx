@@ -162,27 +162,27 @@ export default function BankLedgerPage() {
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <StatCard
           label="Opening Balance"
-          value={isLoading ? "—" : formatRs(summary?.openingBalance)}
+          value={isLoading ? "—" : formatRs(summary?.openingBalance, { alwaysDecimals: true })}
           subtext={isBaseline ? "Initial baseline opening" : "Carried from previous month"}
           icon={<Landmark className="w-5 h-5" />}
         />
         <StatCard
           label="Total Credits (Inflow)"
-          value={isLoading ? "—" : formatRs(summary?.totalCashInflow)}
+          value={isLoading ? "—" : formatRs(summary?.totalCashInflow, { alwaysDecimals: true })}
           subtext="Deposits + Repayments + Interest"
           icon={<ArrowDownLeft className="w-5 h-5" />}
           tone="emerald"
         />
         <StatCard
           label="Total Debits (Outflow)"
-          value={isLoading ? "—" : formatRs(summary?.totalCashOutflow)}
+          value={isLoading ? "—" : formatRs(summary?.totalCashOutflow, { alwaysDecimals: true })}
           subtext="Disbursed + Charges + Expenses"
           icon={<ArrowUpRight className="w-5 h-5" />}
           tone="rose"
         />
         <StatCard
           label="Closing Balance"
-          value={isLoading ? "—" : formatRs(summary?.closingBalance)}
+          value={isLoading ? "—" : formatRs(summary?.closingBalance, { alwaysDecimals: true })}
           subtext="Opening + Credits − Debits"
           icon={<Scale className="w-5 h-5" />}
           tone="blue"
@@ -207,14 +207,14 @@ export default function BankLedgerPage() {
                 <div key={r.label} className="px-6 py-3.5 flex items-center justify-between text-sm">
                   <span className="text-slate-700 dark:text-slate-300">{r.label}</span>
                   <span className="font-semibold tabular-nums text-emerald-700 dark:text-emerald-400">
-                    + {formatRs(r.amount)}
+                    + {formatRs(r.amount, { alwaysDecimals: true })}
                   </span>
                 </div>
               ))}
               <div className="px-6 py-4 bg-slate-50 dark:bg-slate-950/50 flex items-center justify-between text-sm font-bold">
                 <span>Total Credits</span>
                 <span className="tabular-nums text-emerald-700 dark:text-emerald-300">
-                  {formatRs(summary?.totalCashInflow)}
+                  {formatRs(summary?.totalCashInflow, { alwaysDecimals: true })}
                 </span>
               </div>
             </div>
@@ -232,14 +232,14 @@ export default function BankLedgerPage() {
                 <div key={r.label} className="px-6 py-3.5 flex items-center justify-between text-sm">
                   <span className="text-slate-700 dark:text-slate-300">{r.label}</span>
                   <span className="font-semibold tabular-nums text-rose-600 dark:text-rose-400">
-                    − {formatRs(r.amount)}
+                    − {formatRs(r.amount, { alwaysDecimals: true })}
                   </span>
                 </div>
               ))}
               <div className="px-6 py-4 bg-slate-50 dark:bg-slate-950/50 flex items-center justify-between text-sm font-bold">
                 <span>Total Debits</span>
                 <span className="tabular-nums text-rose-600 dark:text-rose-400">
-                  {formatRs(summary?.totalCashOutflow)}
+                  {formatRs(summary?.totalCashOutflow, { alwaysDecimals: true })}
                 </span>
               </div>
             </div>

@@ -10,25 +10,25 @@ import { getAdminDepositStats } from "@/lib/actions/deposit";
 import { getFinancialHealth } from "@/lib/actions/loan";
 import { getBankLedgerFast } from "@/lib/services/ledger-service";
 import {
+  compareNepaliMonths,
   escapeRegex,
-  getCurrentNepaliDate,
+  getNepaliMonthRange,
   parseNepaliMonth,
 } from "@/lib/domain/nepali-date";
 import { calculateBankLedgerClosing, calculateOrgValuationAndNav } from "@/lib/domain/ledger-math";
 import { calculateLoanStats } from "@/lib/domain/loan-math";
 
 /**
- * Member-Scoped Monthly Audited Report API:
- * Returns the Cooperative's official monthly audited financial statement
- * PLUS the authenticated member's own personal monthly deposit & loan audit.
- * Strictly never leaks other individual members' private data.
+ * Member-Scoped Publish-Gated Monthly Audited Report API:
+ * STRICT GATE: Members can ONLY view & download cooperative audited statements
+ * up to `Organization.publishedAudit.latestPublishedMonth / Year`!
+ * Unpublished / late-audit months are NEVER leaked to members.
  */
 export async function GET(req: NextRequest) {
   try {
     const { searchParams } = new URL(req.url);
     const requestedUserId = searchParams.get("userId") || undefined;
 
-    // Determine target user via session/member guard
     const { actor, targetUserId } = await (async () => {
       if (requestedUserId) {
         const res = await requireMemberAccess(requestedUserId, { verifyActive: false });
@@ -42,11 +42,14 @@ export async function GET(req: NextRequest) {
     await connectDB();
     const memberObjId = new mongoose.Types.ObjectId(targetUserId);
     const member = await User.findById(memberObjId)
-      .select("name nickname accountNumber email phoneNumber committeeRole advanceBalance organizationId")
+      .select("name nickname accountNumber email phoneNumber committeeRole advanceBalance organizationId entryNavPaid")
       .lean();
 
     if (!member || !member.organizationId) {
-      return NextResponse.json({ success: false, error: "Member or organization not found." }, { status: 404 });
+      return NextResponse.json(
+        { success: false, error: "Member or organization not found." },
+        { status: 404 }
+      );
     }
 
     const organizationId = member.organizationId.toString();
@@ -55,15 +58,72 @@ export async function GET(req: NextRequest) {
     }
 
     const orgObjId = new mongoose.Types.ObjectId(organizationId);
-    const currentBs = getCurrentNepaliDate();
-    const monthParam = searchParams.get("month") || `${currentBs.monthName} ${currentBs.year}`;
-    const parsed = parseNepaliMonth(monthParam);
-    const monthStr = parsed.valid ? parsed.normalized : `${currentBs.monthName} ${currentBs.year}`;
+    const org = await Organization.findById(orgObjId)
+      .select("name bankDetails config financials rateHistory publishedAudit")
+      .lean();
+
+    if (!org) {
+      return NextResponse.json({ success: false, error: "Organization not found." }, { status: 404 });
+    }
+
+    // STRICT PUBLISH CUTOFF GATE
+    const pubMonth = org.publishedAudit?.latestPublishedMonth;
+    const pubYear = org.publishedAudit?.latestPublishedYear;
+    const pubParsed =
+      pubMonth && pubYear ? parseNepaliMonth(`${pubMonth} ${pubYear}`) : null;
+
+    if (!pubParsed || !pubParsed.valid) {
+      return NextResponse.json({
+        success: true,
+        data: {
+          isPublished: false,
+          latestPublishedMonthStr: null,
+          publishedAt: null,
+          availableMonths: [],
+          organization: {
+            name: org.name,
+            bankDetails: org.bankDetails,
+          },
+          member: {
+            name: member.name,
+            accountNumber: member.accountNumber,
+          },
+        },
+      });
+    }
+
+    const latestPublishedMonthStr = pubParsed.normalized;
+    const baselineMonthStr =
+      org.financials?.initialOpeningMonth && org.financials?.initialOpeningYear
+        ? `${org.financials.initialOpeningMonth} ${org.financials.initialOpeningYear}`
+        : latestPublishedMonthStr;
+
+    const availableMonths =
+      compareNepaliMonths(baselineMonthStr, latestPublishedMonthStr) <= 0
+        ? getNepaliMonthRange(baselineMonthStr, latestPublishedMonthStr)
+        : [latestPublishedMonthStr];
+
+    // Clamp requested month strictly to <= latestPublishedMonthStr
+    const monthParam = searchParams.get("month") || "";
+    const reqParsed = monthParam ? parseNepaliMonth(monthParam) : null;
+    let monthStr = latestPublishedMonthStr;
+    let wasClampedToPublished = false;
+
+    if (reqParsed && reqParsed.valid) {
+      if (compareNepaliMonths(reqParsed.normalized, latestPublishedMonthStr) > 0) {
+        monthStr = latestPublishedMonthStr;
+        wasClampedToPublished = true;
+      } else if (compareNepaliMonths(reqParsed.normalized, baselineMonthStr) < 0) {
+        monthStr = baselineMonthStr;
+      } else {
+        monthStr = reqParsed.normalized;
+      }
+    }
+
     const effParsed = parseNepaliMonth(monthStr);
     const monthExactRegex = new RegExp(`^${escapeRegex(monthStr)}$`, "i");
 
     const [
-      org,
       statsRes,
       healthRes,
       ledger,
@@ -72,9 +132,6 @@ export async function GET(req: NextRequest) {
       memberAllApprovedAgg,
       memberActiveLoans,
     ] = await Promise.all([
-      Organization.findById(orgObjId)
-        .select("name bankDetails config financials rateHistory")
-        .lean(),
       getAdminDepositStats(organizationId, monthStr),
       getFinancialHealth(organizationId, effParsed.monthName, effParsed.year),
       getBankLedgerFast(organizationId, monthStr),
@@ -107,11 +164,6 @@ export async function GET(req: NextRequest) {
 
     const stats = statsRes.success && "data" in statsRes ? statsRes.data : null;
     const health = healthRes.success && "data" in healthRes ? healthRes.data : null;
-
-    const baselineMonthStr =
-      org?.financials?.initialOpeningMonth && org?.financials?.initialOpeningYear
-        ? `${org.financials.initialOpeningMonth} ${org.financials.initialOpeningYear}`
-        : "";
     const isBaseline = baselineMonthStr === monthStr;
 
     const ledgerSummary = ledger
@@ -124,8 +176,8 @@ export async function GET(req: NextRequest) {
           bankCharges: ledger.bankCharges || 0,
           totalExpenditure: ledger.totalExpenditure || 0,
           isBaselineMonth: isBaseline,
-          initialBankCharges: org?.financials?.initialBankCharges || 0,
-          initialExpenditure: org?.financials?.initialExpenditure || 0,
+          initialBankCharges: org.financials?.initialBankCharges || 0,
+          initialExpenditure: org.financials?.initialExpenditure || 0,
         })
       : null;
 
@@ -141,8 +193,8 @@ export async function GET(req: NextRequest) {
 
     const activeLoanSummaries = memberActiveLoans.map((l) => {
       const ls = calculateLoanStats(l as any, undefined, {
-        defaultRenewalPeriod: org?.config?.renewalPeriod || 180,
-        rateHistory: (org?.rateHistory || []) as any,
+        defaultRenewalPeriod: org.config?.renewalPeriod || 180,
+        rateHistory: (org.rateHistory || []) as any,
       });
       return {
         _id: l._id.toString(),
@@ -161,13 +213,18 @@ export async function GET(req: NextRequest) {
       success: true,
       data: JSON.parse(
         JSON.stringify({
+          isPublished: true,
           month: monthStr,
+          latestPublishedMonthStr,
+          publishedAt: org.publishedAudit?.publishedAt || null,
+          wasClampedToPublished,
+          availableMonths,
           organization: {
-            name: org?.name,
-            bankDetails: org?.bankDetails,
+            name: org.name,
+            bankDetails: org.bankDetails,
             baseline: {
-              month: org?.financials?.initialOpeningMonth || "",
-              year: org?.financials?.initialOpeningYear || 0,
+              month: org.financials?.initialOpeningMonth || "",
+              year: org.financials?.initialOpeningYear || 0,
             },
           },
           cooperative: {
@@ -187,6 +244,7 @@ export async function GET(req: NextRequest) {
             accountNumber: member.accountNumber,
             committeeRole: member.committeeRole || "Sadasya",
             advanceBalance: member.advanceBalance || 0,
+            entryNavPaid: member.entryNavPaid || 0,
             cumulativeSavings: memberAllApprovedAgg[0]?.totalDeposited || 0,
             cumulativeFines: memberAllApprovedAgg[0]?.totalFines || 0,
             approvedDepositsCount: memberAllApprovedAgg[0]?.count || 0,

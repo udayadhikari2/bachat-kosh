@@ -16,6 +16,7 @@ import {
 import { AppModal } from "@/components/ui/Modal";
 import { ProofViewerModal } from "@/components/ui/ProofViewerModal";
 import { StatusBadge, formatRs } from "@/components/ui/Primitives";
+import { LoanRenewalCountdown } from "@/components/ui/LoanRenewalCountdown";
 import { formatNepaliDate } from "@/lib/domain/nepali-date";
 import { useLoan360Query } from "@/hooks/queries/useDashboardQueries";
 
@@ -179,6 +180,15 @@ export default function Loan360Drawer({
                     {formatRs(loan.principalAmount)}
                   </span>
                   <StatusBadge status={stats.isOverdue ? "OVERDUE" : loan.status} />
+                  {stats.renewalCount > 0 ? (
+                    <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-indigo-100 text-indigo-800 dark:bg-indigo-500/20 dark:text-indigo-300">
+                      Renewed {stats.renewalCount}×
+                    </span>
+                  ) : (
+                    <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-slate-200 text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                      Original Term (Not Renewed)
+                    </span>
+                  )}
                   {loan.settledSnapshot?.settledAt && (
                     <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-100 text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-300">
                       <Lock className="w-3 h-3" />
@@ -226,6 +236,15 @@ export default function Loan360Drawer({
                 </button>
               </div>
             </div>
+
+            {/* Live Renewal Countdown for Active / Overdue Loans */}
+            {(loan.status === "ACTIVE" || loan.status === "OVERDUE") && loan.dueDate && (
+              <LoanRenewalCountdown
+                dueDate={loan.dueDate}
+                renewalCount={stats.renewalCount}
+                variant="full"
+              />
+            )}
 
             {/* 4 Financial KPIs */}
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">

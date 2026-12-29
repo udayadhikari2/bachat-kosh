@@ -3,13 +3,21 @@
 import { useEffect, useState } from "react";
 import { useSession } from "next-auth/react";
 import toast from "react-hot-toast";
-import { User as UserIcon, Lock, Building2, Palette, Save, Loader2, Sun, Moon } from "lucide-react";
+import { User as UserIcon, Lock, Building2, Palette, Save, Loader2, Sun, Moon, Bell, CalendarClock, ShieldCheck, Mail } from "lucide-react";
 import PageHeader from "@/components/dashboard/PageHeader";
 import { SyncAllButton } from "@/components/dashboard/SyncAllModal";
 import RateRevisionSection from "@/components/dashboard/RateRevisionSection";
+import AuditLogSection from "@/components/dashboard/AuditLogSection";
+import SmtpSettingsSection from "@/components/dashboard/SmtpSettingsSection";
+import ChangeEmailCard from "@/components/security/ChangeEmailCard";
+import PasskeyManagerCard from "@/components/security/PasskeyManagerCard";
 import { useTheme } from "@/components/providers/ThemeProvider";
 import { changeUserPassword, updateUser } from "@/lib/actions/user";
-import { getOrganization, updateOrganization } from "@/lib/actions/organization";
+import {
+  getOrganization,
+  updateOrganization,
+  updateOrganizationNotificationSettings,
+} from "@/lib/actions/organization";
 import { useInvalidateFinance } from "@/hooks/queries/useDashboardQueries";
 
 export default function SettingsPage() {
@@ -29,7 +37,9 @@ export default function SettingsPage() {
     | undefined;
 
   const isPrimaryAdmin = user?.role === "ADMIN";
-  const [activeTab, setActiveTab] = useState<"profile" | "security" | "organization" | "appearance">("profile");
+  const [activeTab, setActiveTab] = useState<
+    "profile" | "security" | "organization" | "smtp" | "rates" | "audit" | "appearance"
+  >("profile");
 
   // Profile state
   const [name, setName] = useState("");
@@ -59,6 +69,15 @@ export default function SettingsPage() {
     liquidityReservePercentage: 10,
   });
   const [savingOrg, setSavingOrg] = useState(false);
+  const [notifPolicy, setNotifPolicy] = useState({
+    broadcastLoanDisbursedToAll: false,
+    broadcastMonthlyReportPublished: true,
+    broadcastRateRevisionToAll: true,
+    autoMonthlyDepositReminder: true,
+    autoLoanDueReminder: true,
+    loanReminderDaysBefore: 15,
+  });
+  const [savingNotifPolicy, setSavingNotifPolicy] = useState(false);
 
   useEffect(() => {
     if (user) {
@@ -86,6 +105,19 @@ export default function SettingsPage() {
             renewalChargeRate: o.config?.renewalChargeRate ?? 0.5,
             showLiquidityWarning: Boolean(o.config?.showLiquidityWarning),
             liquidityReservePercentage: o.config?.liquidityReservePercentage ?? 10,
+          });
+          setNotifPolicy({
+            broadcastLoanDisbursedToAll: Boolean(
+              o.notificationSettings?.broadcastLoanDisbursedToAll
+            ),
+            broadcastMonthlyReportPublished:
+              o.notificationSettings?.broadcastMonthlyReportPublished !== false,
+            broadcastRateRevisionToAll:
+              o.notificationSettings?.broadcastRateRevisionToAll !== false,
+            autoMonthlyDepositReminder:
+              o.notificationSettings?.autoMonthlyDepositReminder !== false,
+            autoLoanDueReminder: o.notificationSettings?.autoLoanDueReminder !== false,
+            loanReminderDaysBefore: o.notificationSettings?.loanReminderDaysBefore ?? 15,
           });
         }
       });
@@ -160,8 +192,11 @@ export default function SettingsPage() {
 
   const tabs = [
     { id: "profile", label: "Profile", icon: UserIcon, show: true },
-    { id: "security", label: "Security", icon: Lock, show: true },
+    { id: "security", label: "Security & Biometric", icon: Lock, show: true },
     { id: "organization", label: "Organization Rules", icon: Building2, show: isPrimaryAdmin },
+    { id: "smtp", label: "Email / Google SMTP", icon: Mail, show: isPrimaryAdmin },
+    { id: "rates", label: "Rate Revisions", icon: CalendarClock, show: isPrimaryAdmin },
+    { id: "audit", label: "Audit Trail", icon: ShieldCheck, show: isPrimaryAdmin },
     { id: "appearance", label: "Appearance", icon: Palette, show: true },
   ].filter((t) => t.show);
 
@@ -198,106 +233,105 @@ export default function SettingsPage() {
 
         <div className="lg:col-span-3 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-xs">
           {activeTab === "profile" && (
-            <form onSubmit={handleSaveProfile} className="space-y-4 max-w-lg">
-              <h2 className="text-base font-bold text-slate-900 dark:text-white">
-                Account Profile
-              </h2>
-              <div>
-                <label className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">
-                  Full Name
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
-                />
-              </div>
-              <div>
-                <label className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">
-                  Nickname
-                </label>
-                <input
-                  type="text"
-                  value={nickname}
-                  onChange={(e) => setNickname(e.target.value)}
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
-                />
-              </div>
-              <div>
-                <label className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">
-                  Email Address
-                </label>
-                <input
-                  type="email"
-                  disabled
-                  value={user?.email || ""}
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 text-slate-500 text-sm"
-                />
-              </div>
-              <button
-                type="submit"
-                disabled={savingProfile}
-                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold cursor-pointer disabled:opacity-50"
-              >
-                {savingProfile ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
-                Save Profile
-              </button>
-            </form>
+            <div className="space-y-6 max-w-xl">
+              <form onSubmit={handleSaveProfile} className="space-y-4">
+                <h2 className="text-base font-bold text-slate-900 dark:text-white">
+                  Account Profile
+                </h2>
+                <div>
+                  <label className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Full Name
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Nickname
+                  </label>
+                  <input
+                    type="text"
+                    value={nickname}
+                    onChange={(e) => setNickname(e.target.value)}
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={savingProfile}
+                  className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold cursor-pointer disabled:opacity-50"
+                >
+                  {savingProfile ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
+                  Save Profile
+                </button>
+              </form>
+
+              {user?.email && (
+                <ChangeEmailCard currentEmail={user.email} />
+              )}
+            </div>
           )}
 
           {activeTab === "security" && (
-            <form onSubmit={handleSavePassword} className="space-y-4 max-w-lg">
-              <h2 className="text-base font-bold text-slate-900 dark:text-white">
-                Change Password
-              </h2>
-              <div>
-                <label className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">
-                  Current Password
-                </label>
-                <input
-                  type="password"
-                  required
-                  value={currentPass}
-                  onChange={(e) => setCurrentPass(e.target.value)}
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
-                />
-              </div>
-              <div>
-                <label className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">
-                  New Password (min 8 characters)
-                </label>
-                <input
-                  type="password"
-                  required
-                  minLength={8}
-                  value={newPass}
-                  onChange={(e) => setNewPass(e.target.value)}
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
-                />
-              </div>
-              <div>
-                <label className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">
-                  Confirm New Password
-                </label>
-                <input
-                  type="password"
-                  required
-                  value={confirmPass}
-                  onChange={(e) => setConfirmPass(e.target.value)}
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
-                />
-              </div>
-              <button
-                type="submit"
-                disabled={savingPass}
-                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold cursor-pointer disabled:opacity-50"
-              >
-                {savingPass ? <Loader2 className="w-4 h-4 animate-spin" /> : <Lock className="w-4 h-4" />}
-                Update Password
-              </button>
-            </form>
+            <div className="space-y-6 max-w-2xl">
+              <form onSubmit={handleSavePassword} className="space-y-4 max-w-lg">
+                <h2 className="text-base font-bold text-slate-900 dark:text-white">
+                  Change Password
+                </h2>
+                <div>
+                  <label className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Current Password
+                  </label>
+                  <input
+                    type="password"
+                    required
+                    value={currentPass}
+                    onChange={(e) => setCurrentPass(e.target.value)}
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    New Password (min 8 characters)
+                  </label>
+                  <input
+                    type="password"
+                    required
+                    minLength={8}
+                    value={newPass}
+                    onChange={(e) => setNewPass(e.target.value)}
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Confirm New Password
+                  </label>
+                  <input
+                    type="password"
+                    required
+                    value={confirmPass}
+                    onChange={(e) => setConfirmPass(e.target.value)}
+                    className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
+                  />
+                </div>
+                <button
+                  type="submit"
+                  disabled={savingPass}
+                  className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold cursor-pointer disabled:opacity-50"
+                >
+                  {savingPass ? <Loader2 className="w-4 h-4 animate-spin" /> : <Lock className="w-4 h-4" />}
+                  Update Password
+                </button>
+              </form>
+
+              <PasskeyManagerCard />
+            </div>
           )}
 
           {activeTab === "organization" && isPrimaryAdmin && (
@@ -448,8 +482,136 @@ export default function SettingsPage() {
                 onUpdated={invalidateFinance}
               />
             )}
+
+            {/* Organization Notification Policy & Broadcast Controls */}
+            {user?.organizationId && (
+              <div className="pt-6 mt-6 border-t border-slate-200 dark:border-slate-800 space-y-4 max-w-2xl">
+                <div>
+                  <h3 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
+                    <Bell className="w-4 h-4 text-emerald-600" />
+                    Notification Privacy &amp; Broadcast Rules
+                  </h3>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Personal deposit approvals, loan receipts, and advance updates always go
+                    strictly to the specific member. Configure organization-wide broadcasts and
+                    auto-reminders below.
+                  </p>
+                </div>
+
+                <div className="space-y-2.5 text-sm">
+                  {(
+                    [
+                      [
+                        "broadcastLoanDisbursedToAll",
+                        "Broadcast to ALL members when any member takes / receives a loan",
+                      ],
+                      [
+                        "broadcastMonthlyReportPublished",
+                        "Notify ALL members when Admin publishes a monthly audited report",
+                      ],
+                      [
+                        "broadcastRateRevisionToAll",
+                        "Notify ALL members when interest, penalty, or service rates change",
+                      ],
+                      [
+                        "autoMonthlyDepositReminder",
+                        "Auto-send private unpaid monthly deposit reminders (unpaid members only)",
+                      ],
+                      [
+                        "autoLoanDueReminder",
+                        "Auto-send private loan due-soon & overdue reminders (borrowers only)",
+                      ],
+                    ] as const
+                  ).map(([key, label]) => (
+                    <label
+                      key={key}
+                      className="flex items-center justify-between gap-3 p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-950/40 cursor-pointer"
+                    >
+                      <span className="text-xs sm:text-sm text-slate-700 dark:text-slate-200">
+                        {label}
+                      </span>
+                      <input
+                        type="checkbox"
+                        checked={notifPolicy[key]}
+                        onChange={(e) =>
+                          setNotifPolicy((p) => ({ ...p, [key]: e.target.checked }))
+                        }
+                        className="rounded border-slate-300 text-emerald-600 shrink-0"
+                      />
+                    </label>
+                  ))}
+
+                  <div className="flex items-center justify-between gap-3 p-3 rounded-xl border border-slate-200 dark:border-slate-800">
+                    <span className="text-xs sm:text-sm text-slate-700 dark:text-slate-200">
+                      Loan due reminder lead time (days before due date)
+                    </span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={60}
+                      value={notifPolicy.loanReminderDaysBefore}
+                      onChange={(e) =>
+                        setNotifPolicy((p) => ({
+                          ...p,
+                          loanReminderDaysBefore: Number(e.target.value) || 15,
+                        }))
+                      }
+                      className="w-20 px-2.5 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm text-right tabular-nums"
+                    />
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  disabled={savingNotifPolicy}
+                  onClick={async () => {
+                    if (!user?.organizationId) return;
+                    setSavingNotifPolicy(true);
+                    try {
+                      const res = await updateOrganizationNotificationSettings(
+                        user.organizationId,
+                        notifPolicy
+                      );
+                      if (!res.success) {
+                        toast.error(("error" in res && res.error) || "Could not save notification rules");
+                        return;
+                      }
+                      toast.success("Notification privacy & broadcast rules saved.");
+                      invalidateFinance();
+                    } finally {
+                      setSavingNotifPolicy(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold cursor-pointer disabled:opacity-50"
+                >
+                  {savingNotifPolicy ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Save className="w-4 h-4" />
+                  )}
+                  Save Notification Rules
+                </button>
+              </div>
+            )}
             </div>
           )}
+
+          {activeTab === "smtp" && isPrimaryAdmin && user?.organizationId && (
+            <SmtpSettingsSection
+              organizationId={user.organizationId}
+              adminEmail={user.email}
+            />
+          )}
+
+          {activeTab === "rates" && isPrimaryAdmin && user?.organizationId && (
+            <RateRevisionSection
+              organizationId={user.organizationId}
+              onUpdated={invalidateFinance}
+              standalone
+            />
+          )}
+
+          {activeTab === "audit" && isPrimaryAdmin && <AuditLogSection />}
 
           {activeTab === "appearance" && (
             <div className="space-y-4 max-w-lg">

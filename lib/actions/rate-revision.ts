@@ -6,6 +6,7 @@ import connectDB from "@/lib/db";
 import { withTransaction } from "@/lib/db/transactions";
 import Organization from "@/lib/models/Organization";
 import Loan from "@/lib/models/Loan";
+import Notification from "@/lib/models/Notification";
 import AdminAudit from "@/lib/models/AdminAudit";
 import { requireOrgAdmin, actionErrorResponse } from "@/lib/auth/guards";
 import { adToBs, bsToAd, formatNepaliDate } from "@/lib/domain/nepali-date";
@@ -14,6 +15,8 @@ import {
   DEFAULT_LOAN_PERIOD_DAYS,
   resolveEffectiveRates,
 } from "@/lib/domain/loan-math";
+import { sendBatchOrgEmails } from "@/lib/email/email-service";
+import { getPortalBaseUrl, renderDynamicEmail } from "@/lib/email/templates";
 
 export interface RateRevisionInput {
   effectiveFrom: Date | string;
@@ -316,12 +319,67 @@ export async function addRateRevision(
         { session }
       );
 
+      if (org.notificationSettings?.broadcastRateRevisionToAll !== false) {
+        await Notification.create(
+          [
+            {
+              organizationId: org._id,
+              senderId: new mongoose.Types.ObjectId(admin.id),
+              targetRole: "USER",
+              category: "SYSTEM",
+              actionUrl: "/dashboard?tab=loans",
+              title: `Loan Rates Revised (Effective ${bsLabel})`,
+              message: `New cooperative rates effective from ${bsLabel}: Base Interest ${interestRate}%, Overdue Penalty ${penaltyRate}%, Service Charge ${serviceChargeRate}%, Renewal ${renewalChargeRate}%.`,
+              type: "INFO",
+              isRead: false,
+              readBy: [],
+            },
+          ],
+          { session }
+        );
+      }
+
       return { effectiveBsDate: bsLabel, updatedServiceChargeCount };
     });
 
     revalidatePath("/dashboard/settings");
     revalidatePath("/dashboard/loans");
     revalidatePath("/dashboard");
+
+    // Non-blocking Rate Revision broadcast via Google SMTP
+    sendBatchOrgEmails({
+      organizationId: scopedOrgId,
+      targetRole: "USER",
+      category: "SYSTEM",
+      settingGate: "rateRevisionEmails",
+      dedupeKeyPrefix: `rate-rev:${result.effectiveBsDate}`,
+      buildForUser: ({ ctx, user }) => {
+        const rendered = renderDynamicEmail({
+          orgName: ctx.orgName,
+          templateConfig: ctx.templateConfig,
+          recipientName: user.name,
+          badgeText: "Policy Rate Revision",
+          badgeTone: "indigo",
+          headline: `Loan & Service Rates Revised — Effective ${result.effectiveBsDate}`,
+          introText:
+            "Our cooperative has updated its interest and fee schedule. All existing loans preserve prior rates up to the effective date and apply the revised rates piecewise from the effective date onward.",
+          rows: [
+            { label: "Effective Date (BS)", value: result.effectiveBsDate, highlight: true },
+            { label: "Base Loan Interest", value: `${interestRate}% p.a.` },
+            { label: "Overdue Penalty Rate", value: `${penaltyRate}% p.a.` },
+            { label: "Service Charge", value: `${serviceChargeRate}%` },
+            { label: "Renewal Charge", value: `${renewalChargeRate}%` },
+          ],
+          ctaLabel: "View My Loans",
+          ctaUrl: `${getPortalBaseUrl()}/dashboard?tab=loans`,
+        });
+        return {
+          subject: `Cooperative Rate Revision Effective ${result.effectiveBsDate} — ${ctx.orgName}`,
+          ...rendered,
+        };
+      },
+    }).catch(() => {});
+
     return { success: true, data: result };
   } catch (error) {
     return actionErrorResponse(error);

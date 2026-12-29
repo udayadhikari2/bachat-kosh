@@ -4,11 +4,11 @@ import { Suspense, useEffect, useMemo, useState } from "react";
 import { useSession } from "next-auth/react";
 import { useSearchParams } from "next/navigation";
 import toast from "react-hot-toast";
-import { Send, Search, Users, Loader2, Check } from "lucide-react";
+import { Send, Search, Users, Loader2, Check, BellRing, Mail, Sparkles } from "lucide-react";
 import PageHeader from "@/components/dashboard/PageHeader";
 import { TableSkeleton } from "@/components/ui/Primitives";
 import { useUsersQuery } from "@/hooks/queries/useDashboardQueries";
-import { sendNotification } from "@/lib/actions/notification";
+import { sendAutomatedOrgReminders, sendNotification } from "@/lib/actions/notification";
 
 function NotificationsCenterInner() {
   const { data: session } = useSession();
@@ -31,7 +31,61 @@ function NotificationsCenterInner() {
   const [title, setTitle] = useState("");
   const [message, setMessage] = useState("");
   const [type, setType] = useState<"INFO" | "WARNING" | "SUCCESS">("INFO");
+  const [sendEmail, setSendEmail] = useState(true);
+  const [isFestive, setIsFestive] = useState(false);
   const [sending, setSending] = useState(false);
+
+  const OCCASION_TEMPLATES = [
+    {
+      label: "Dashain Greeting",
+      title: "Happy Bijaya Dashami!",
+      message:
+        "Wishing you and your family abundant blessings, happiness, good health, and financial prosperity on the auspicious occasion of Bijaya Dashami!",
+      type: "SUCCESS" as const,
+      festive: true,
+    },
+    {
+      label: "Tihar Greeting",
+      title: "Happy Deepawali & Tihar!",
+      message:
+        "May the festival of lights illuminate your home with peace, joy, and lasting prosperity. Warm Tihar wishes from our entire cooperative family!",
+      type: "SUCCESS" as const,
+      festive: true,
+    },
+    {
+      label: "Nepali New Year",
+      title: "Happy Nepali New Year (Naya Barsa)!",
+      message:
+        "Wishing every member a joyful, healthy, and financially rewarding New Year ahead. Thank you for growing our community savings together!",
+      type: "SUCCESS" as const,
+      festive: true,
+    },
+    {
+      label: "AGM Invitation",
+      title: "Annual General Meeting (AGM) Invitation",
+      message:
+        "You are warmly invited to attend our Cooperative Annual General Meeting to review our annual audited financial report, NAV growth, and upcoming fiscal plans.",
+      type: "INFO" as const,
+      festive: false,
+    },
+  ];
+  const [dispatchingAuto, setDispatchingAuto] = useState(false);
+
+  const handleDispatchAutoReminders = async () => {
+    setDispatchingAuto(true);
+    try {
+      const res = await sendAutomatedOrgReminders();
+      if (!res.success) {
+        toast.error(res.error || "Failed to send automated reminders");
+        return;
+      }
+      toast.success(
+        `Sent ${res.depositRemindersSent} private unpaid-deposit reminder(s) and ${res.loanRemindersSent} private loan-due reminder(s)!`
+      );
+    } finally {
+      setDispatchingAuto(false);
+    }
+  };
 
   // Support deep-link ?recipientId=... from Members directory
   useEffect(() => {
@@ -91,15 +145,23 @@ function NotificationsCenterInner() {
         title: title.trim(),
         message: message.trim(),
         type,
+        sendEmail,
+        isFestive,
       });
 
       if (!res.success) {
         toast.error(res.error || "Failed to send notification");
         return;
       }
-      toast.success("Notification dispatched.");
+      const es = "emailSummary" in res ? res.emailSummary : undefined;
+      toast.success(
+        es && sendEmail
+          ? `Notification sent! Emails delivered: ${es.sentCount}${es.failedCount ? `, failed: ${es.failedCount}` : ""}.`
+          : "Notification dispatched."
+      );
       setTitle("");
       setMessage("");
+      setIsFestive(false);
       setSelectedIds(new Set());
     } finally {
       setSending(false);
@@ -110,7 +172,24 @@ function NotificationsCenterInner() {
     <div className="space-y-6">
       <PageHeader
         title="Notifications Center"
-        description="Send organization-scoped announcements or targeted member reminders."
+        description="Send organization-scoped announcements or private member reminders."
+        actions={
+          !isDev ? (
+            <button
+              type="button"
+              onClick={handleDispatchAutoReminders}
+              disabled={dispatchingAuto}
+              className="h-9 px-4 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              {dispatchingAuto ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <BellRing className="w-4 h-4" />
+              )}
+              Send Unpaid &amp; Loan Due Reminders
+            </button>
+          ) : undefined
+        }
       />
 
       <div className="grid grid-cols-1 lg:grid-cols-5 gap-6">
@@ -206,13 +285,64 @@ function NotificationsCenterInner() {
             />
           </div>
 
+          <div>
+            <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1.5 flex items-center gap-1">
+              <Sparkles className="w-3.5 h-3.5 text-amber-500" />
+              Quick Special Occasion Templates
+            </label>
+            <div className="flex flex-wrap gap-1.5">
+              {OCCASION_TEMPLATES.map((tpl) => (
+                <button
+                  key={tpl.label}
+                  type="button"
+                  onClick={() => {
+                    setTitle(tpl.title);
+                    setMessage(tpl.message);
+                    setType(tpl.type);
+                    setIsFestive(tpl.festive);
+                    setSendEmail(true);
+                  }}
+                  className="px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 hover:border-emerald-400 text-[11px] font-semibold text-slate-700 dark:text-slate-200 cursor-pointer"
+                >
+                  {tpl.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="space-y-2 p-3 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/50">
+            <label className="flex items-center justify-between gap-2 text-xs font-semibold text-slate-700 dark:text-slate-200 cursor-pointer">
+              <span className="flex items-center gap-1.5">
+                <Mail className="w-3.5 h-3.5 text-emerald-600" />
+                Also Send via Email (Google SMTP)
+              </span>
+              <input
+                type="checkbox"
+                checked={sendEmail}
+                onChange={(e) => setSendEmail(e.target.checked)}
+                className="rounded border-slate-300 text-emerald-600"
+              />
+            </label>
+            {sendEmail && (
+              <label className="flex items-center justify-between gap-2 text-[11px] text-slate-500 cursor-pointer">
+                <span>Use Festive Celebration Email Layout</span>
+                <input
+                  type="checkbox"
+                  checked={isFestive}
+                  onChange={(e) => setIsFestive(e.target.checked)}
+                  className="rounded border-slate-300 text-amber-500"
+                />
+              </label>
+            )}
+          </div>
+
           <button
             type="submit"
             disabled={sending}
             className="w-full inline-flex items-center justify-center gap-2 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold cursor-pointer disabled:opacity-50"
           >
             {sending ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
-            Send Notification
+            {sendEmail ? "Send In-App + Email" : "Send Notification"}
           </button>
         </form>
 

@@ -18,12 +18,14 @@ import {
   Wallet,
   Eye,
   Users,
+  Calculator,
 } from "lucide-react";
 import PageHeader from "@/components/dashboard/PageHeader";
 import AdvanceAdjustModal from "@/components/dashboard/AdvanceAdjustModal";
 import Member360Drawer from "@/components/dashboard/Member360Drawer";
 import ImportMembersModal from "@/components/dashboard/ImportMembersModal";
 import { StatusBadge, TableSkeleton, EmptyState, formatRs } from "@/components/ui/Primitives";
+import { PaginationBar } from "@/components/ui/PaginationBar";
 import { AppModal } from "@/components/ui/Modal";
 import { ConfirmPasswordModal } from "@/components/ui/ConfirmPasswordModal";
 import {
@@ -49,6 +51,8 @@ export default function UsersPage() {
 
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState<"ALL" | "ACTIVE" | "DISABLED">("ALL");
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(30);
   const [formOpen, setFormOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
   const [editingUser, setEditingUser] = useState<any | null>(null);
@@ -70,6 +74,8 @@ export default function UsersPage() {
     isLoanApprover: false,
     isSecondaryAdmin: false,
     isMinor: false,
+    guardianId: "",
+    dateOfBirth: "",
     password: "",
   });
 
@@ -90,6 +96,13 @@ export default function UsersPage() {
     });
   }, [users, search, statusFilter]);
 
+  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+  const safePage = Math.min(page, totalPages);
+  const paginatedUsers = useMemo(
+    () => filtered.slice((safePage - 1) * pageSize, safePage * pageSize),
+    [filtered, safePage, pageSize]
+  );
+
   const openCreate = () => {
     setEditingUser(null);
     setForm({
@@ -103,6 +116,8 @@ export default function UsersPage() {
       isLoanApprover: false,
       isSecondaryAdmin: false,
       isMinor: false,
+      guardianId: "",
+      dateOfBirth: "",
       password: "",
     });
     setProfileFile(null);
@@ -123,6 +138,8 @@ export default function UsersPage() {
       isLoanApprover: Boolean(u.isLoanApprover),
       isSecondaryAdmin: Boolean(u.isSecondaryAdmin),
       isMinor: Boolean(u.isMinor),
+      guardianId: u.guardianId ? String(u.guardianId?._id || u.guardianId) : "",
+      dateOfBirth: u.dateOfBirth ? new Date(u.dateOfBirth).toISOString().slice(0, 10) : "",
       password: "",
     });
     setProfileFile(null);
@@ -145,6 +162,8 @@ export default function UsersPage() {
       fd.append("isLoanApprover", String(form.isLoanApprover));
       fd.append("isSecondaryAdmin", String(form.isSecondaryAdmin));
       fd.append("isMinor", String(form.isMinor));
+      if (form.isMinor && form.guardianId) fd.append("guardianId", form.guardianId);
+      if (form.dateOfBirth) fd.append("dateOfBirth", form.dateOfBirth);
       if (form.password) fd.append("password", form.password);
       const targetOrgId = isDev ? selectedOrgId || actor?.organizationId : actor?.organizationId;
       if (targetOrgId) fd.append("organizationId", targetOrgId);
@@ -219,6 +238,13 @@ export default function UsersPage() {
               <Download className="w-4 h-4" />
               Export
             </button>
+            <Link
+              href="/dashboard?view=nav-entry"
+              className="h-9 px-3.5 rounded-xl border border-emerald-200 dark:border-emerald-500/30 bg-emerald-50/70 dark:bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-500/20 text-sm font-semibold inline-flex items-center gap-1.5"
+            >
+              <Calculator className="w-4 h-4" />
+              Entry NAV
+            </Link>
             <button
               type="button"
               onClick={openCreate}
@@ -288,7 +314,7 @@ export default function UsersPage() {
           <>
             {/* Mobile Responsive Member Cards */}
             <div className="md:hidden divide-y divide-slate-200 dark:divide-slate-800">
-              {filtered.map((u: any) => (
+              {paginatedUsers.map((u: any) => (
                 <div key={u._id} className="p-4 space-y-3">
                   <div className="flex items-start justify-between gap-3">
                     <button
@@ -356,7 +382,7 @@ export default function UsersPage() {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-sm">
-                  {filtered.map((u: any) => (
+                  {paginatedUsers.map((u: any) => (
                     <tr key={u._id} className="hover:bg-slate-50/80 dark:hover:bg-slate-800/40">
                       <td className="px-4 py-3.5">
                         <button
@@ -475,6 +501,17 @@ export default function UsersPage() {
                 </tbody>
               </table>
             </div>
+
+            {filtered.length > 0 && (
+              <PaginationBar
+                currentPage={safePage}
+                totalPages={totalPages}
+                totalItems={filtered.length}
+                pageSize={pageSize}
+                onPageChange={setPage}
+                onPageSizeChange={setPageSize}
+              />
+            )}
           </>
         )}
       </div>
@@ -553,6 +590,17 @@ export default function UsersPage() {
                 className="w-full px-3.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
               />
             </div>
+            <div>
+              <label className="block text-sm font-medium mb-1">
+                Date of Birth (for Auto Birthday Wishes)
+              </label>
+              <input
+                type="date"
+                value={form.dateOfBirth}
+                onChange={(e) => setForm({ ...form, dateOfBirth: e.target.value })}
+                className="w-full px-3.5 py-2 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
+              />
+            </div>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
@@ -609,9 +657,43 @@ export default function UsersPage() {
                 onChange={(e) => setForm({ ...form, isMinor: e.target.checked })}
                 className="rounded border-slate-300 text-emerald-600"
               />
-              Minor Account
+              Minor Account (Switch via Parent)
             </label>
           </div>
+
+          {form.isMinor && (
+            <div className="p-3.5 rounded-xl border border-indigo-200 dark:border-indigo-500/30 bg-indigo-50/50 dark:bg-indigo-500/10 space-y-2">
+              <label className="block text-xs font-bold text-indigo-900 dark:text-indigo-200">
+                Parent / Guardian Major Account
+              </label>
+              <select
+                value={form.guardianId}
+                onChange={(e) => {
+                  const gid = e.target.value;
+                  const parent = users.find((u: any) => u._id === gid);
+                  setForm((f) => ({
+                    ...f,
+                    guardianId: gid,
+                    email: parent?.email ? parent.email : f.email,
+                  }));
+                }}
+                className="w-full px-3 py-2 rounded-xl border border-indigo-200 dark:border-indigo-500/40 bg-white dark:bg-slate-950 text-xs"
+              >
+                <option value="">-- Select Parent / Guardian --</option>
+                {users
+                  .filter((u: any) => !u.isMinor && u._id !== editingUser?._id)
+                  .map((u: any) => (
+                    <option key={u._id} value={u._id}>
+                      {u.name} (#{u.accountNumber}) — {u.email}
+                    </option>
+                  ))}
+              </select>
+              <p className="text-[11px] text-indigo-700 dark:text-indigo-300">
+                Minor accounts can share their Parent/Guardian&apos;s exact email and are opened
+                exclusively by switching from the Parent&apos;s major account.
+              </p>
+            </div>
+          )}
 
           <div className="flex justify-end gap-2 pt-2">
             <button
