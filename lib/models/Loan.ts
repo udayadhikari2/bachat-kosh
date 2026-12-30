@@ -22,6 +22,8 @@ export interface ILoanPayment {
   remarks?: string;
   intendedAction?: LoanRepaymentIntent;
   verified: boolean;
+  /** True for historic pre-opening upfront fees already included in initial opening balance */
+  excludeFromLedger?: boolean;
 }
 
 export interface ILoanRenewal {
@@ -173,6 +175,7 @@ const LoanSchema: Schema = new Schema(
           enum: ["INTEREST_ONLY", "RENEWAL", "PARTIAL", "FULL_SETTLEMENT"],
         },
         verified: { type: Boolean, default: false },
+        excludeFromLedger: { type: Boolean, default: false },
       },
     ],
     renewalHistory: [

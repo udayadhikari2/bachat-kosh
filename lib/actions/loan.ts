@@ -300,6 +300,8 @@ export async function createLoanRequest(data: {
   activatedAt?: Date | string;
   adminRequesterId?: string;
   isOutflowRecorded?: boolean;
+  isHistoricLoan?: boolean;
+  serviceFeePaidUpfront?: boolean;
   bankCharge?: number;
 }) {
   try {
@@ -335,6 +337,8 @@ export async function createLoanRequest(data: {
     if (!org) return { success: false, error: "Organization not found." };
 
     const isDirectAdminActivation = isAdminActor && Boolean(data.activatedAt);
+    const isHistoricLoan = isDirectAdminActivation && (Boolean(data.isHistoricLoan) || data.isOutflowRecorded === false);
+    const recordOutflow = isHistoricLoan ? false : data.isOutflowRecorded !== false;
     const activatedDate = isDirectAdminActivation ? new Date(data.activatedAt!) : undefined;
     const rateRefDate = activatedDate || new Date();
     const effectiveRates = resolveEffectiveRates(rateRefDate, org.rateHistory, org.config);
@@ -353,11 +357,38 @@ export async function createLoanRequest(data: {
         : effectiveRates.serviceChargeRate;
     const renewalPeriod = org.config?.renewalPeriod || DEFAULT_LOAN_PERIOD_DAYS;
     const serviceChargeAmount = Math.ceil((principal * serviceCharge) / 100);
-    const bankCharge = Math.max(0, Number(data.bankCharge) || 0);
+    // Preserve exact 2-decimal precision for bank transfer fee (org expense deducted in BankLedger)
+    const rawBankCharge = Math.max(0, Number(data.bankCharge) || 0);
+    const bankCharge = isHistoricLoan ? 0 : Math.round(rawBankCharge * 100) / 100;
 
     const dueDate = activatedDate
       ? new Date(activatedDate.getTime() + renewalPeriod * 24 * 60 * 60 * 1000)
       : undefined;
+
+    // Accurately mark backdated loans past renewal dueDate as OVERDUE immediately
+    const initialStatus = isDirectAdminActivation
+      ? dueDate && getNepaliCalendarDays(dueDate, new Date()) > 0
+        ? "OVERDUE"
+        : "ACTIVE"
+      : "PENDING";
+
+    const serviceFeePaidUpfront =
+      isDirectAdminActivation && Boolean(data.serviceFeePaidUpfront) && serviceChargeAmount > 0;
+
+    const initialPayments = serviceFeePaidUpfront && activatedDate
+      ? [
+          {
+            date: activatedDate,
+            amount: serviceChargeAmount,
+            type: "SERVICE_CHARGE" as const,
+            remarks: isHistoricLoan
+              ? "Historic Upfront Service Fee (Included in Initial Opening Fund)"
+              : "Service Fee Paid Upfront on Disbursement",
+            verified: true,
+            excludeFromLedger: isHistoricLoan,
+          },
+        ]
+      : [];
 
     const loan = await Loan.create({
       userId: member._id,
@@ -369,48 +400,84 @@ export async function createLoanRequest(data: {
       penaltyRate,
       serviceCharge,
       serviceChargeAmount,
-      status: isDirectAdminActivation ? "ACTIVE" : "PENDING",
+      serviceChargePaid: serviceFeePaidUpfront ? serviceChargeAmount : 0,
+      status: initialStatus,
       approvedByIds: isDirectAdminActivation ? [new mongoose.Types.ObjectId(actor.id)] : [],
       verifiedById: isDirectAdminActivation ? new mongoose.Types.ObjectId(actor.id) : undefined,
       activatedAt: activatedDate,
       dueDate,
-      isOutflowRecorded: data.isOutflowRecorded !== false,
+      isOutflowRecorded: recordOutflow,
       bankCharge,
+      payments: initialPayments,
     });
 
     if (isDirectAdminActivation && activatedDate) {
-      await Notification.create({
-        organizationId: member.organizationId,
-        senderId: new mongoose.Types.ObjectId(actor.id),
-        recipientId: member._id,
-        relatedId: loan._id,
-        category: "LOAN",
-        actionUrl: "/dashboard?tab=loans",
-        title: "Loan Disbursed & Active",
-        message: `Your loan of Rs. ${principal.toLocaleString()} is now active at ${interestRate}% interest.`,
-        type: "SUCCESS",
-        isRead: false,
-      });
-
-      if (org.notificationSettings?.broadcastLoanDisbursedToAll === true) {
+      if (!isHistoricLoan) {
         await Notification.create({
           organizationId: member.organizationId,
           senderId: new mongoose.Types.ObjectId(actor.id),
-          targetRole: "USER",
+          recipientId: member._id,
           relatedId: loan._id,
           category: "LOAN",
-          actionUrl: "/dashboard?tab=reports",
-          title: "New Cooperative Loan Disbursed",
-          message: `A cooperative loan of Rs. ${principal.toLocaleString()} has been disbursed to ${member.name} (#${member.accountNumber}).`,
-          type: "INFO",
+          actionUrl: "/dashboard?tab=loans",
+          title: "Loan Disbursed & Active",
+          message: `Your loan of Rs. ${principal.toLocaleString()} is now active at ${interestRate}% interest.${
+            serviceFeePaidUpfront
+              ? ` Service fee (Rs. ${serviceChargeAmount.toLocaleString()}) marked paid upfront.`
+              : ""
+          }`,
+          type: "SUCCESS",
           isRead: false,
-          readBy: [member._id],
         });
+
+        if (org.notificationSettings?.broadcastLoanDisbursedToAll === true) {
+          await Notification.create({
+            organizationId: member.organizationId,
+            senderId: new mongoose.Types.ObjectId(actor.id),
+            targetRole: "USER",
+            relatedId: loan._id,
+            category: "LOAN",
+            actionUrl: "/dashboard?tab=reports",
+            title: "New Cooperative Loan Disbursed",
+            message: `A cooperative loan of Rs. ${principal.toLocaleString()} has been disbursed to ${member.name} (#${member.accountNumber}).`,
+            type: "INFO",
+            isRead: false,
+            readBy: [member._id],
+          });
+        }
+
+        // Non-blocking Google SMTP disbursement receipt for live loans
+        sendEmailToMember({
+          organizationId,
+          userId: member._id.toString(),
+          category: "LOAN",
+          settingGate: "loanNotifications",
+          allowFamilyCc: true,
+          build: ({ ctx }) =>
+            buildLoanDisbursedEmail({
+              orgName: ctx.orgName,
+              templateConfig: ctx.templateConfig,
+              borrowerName: member.name,
+              accountNumber: member.accountNumber || "",
+              principalAmount: principal,
+              interestRate,
+              serviceChargeRate: serviceCharge,
+              serviceChargeAmount,
+              netCashDisbursed: serviceFeePaidUpfront
+                ? Math.max(0, principal - serviceChargeAmount)
+                : principal,
+              disbursedDate: activatedDate,
+              dueDate: dueDate || activatedDate,
+              renewalPeriodDays: renewalPeriod,
+            }),
+        }).catch(() => {});
       }
 
-      const bs = adToBs(activatedDate);
-      if (bs.monthName && bs.year) {
-        await reconcileFromMonth(organizationId, `${bs.monthName} ${bs.year}`).catch(console.error);
+      if (recordOutflow) {
+        const bs = adToBs(activatedDate);
+        if (bs.monthName && bs.year) {
+          await reconcileFromMonth(organizationId, `${bs.monthName} ${bs.year}`).catch(console.error);
+        }
       }
     } else {
       await Notification.create({
@@ -488,7 +555,11 @@ export async function verifyLoan(
   loanId: string,
   _ignoredAdminId?: string,
   recordOutflow = true,
-  bankCharge = 0
+  bankCharge = 0,
+  options?: {
+    activatedAt?: Date | string;
+    serviceFeePaidUpfront?: boolean;
+  }
 ) {
   try {
     await connectDB();
@@ -505,24 +576,57 @@ export async function verifyLoan(
     }
 
     const org = await Organization.findById(organizationId)
-      .select("config.renewalPeriod notificationSettings")
+      .select("config rateHistory notificationSettings")
       .lean();
     const renewalPeriod = org?.config?.renewalPeriod || DEFAULT_LOAN_PERIOD_DAYS;
-    const now = new Date();
+    const rawDate = options?.activatedAt ? new Date(options.activatedAt) : new Date();
+    const now = Number.isNaN(rawDate.getTime()) ? new Date() : rawDate;
     const dueDate = new Date(now.getTime() + renewalPeriod * 24 * 60 * 60 * 1000);
+    const effectiveRates = resolveEffectiveRates(now, org?.rateHistory, org?.config);
+    const scRate = existing.useCustomRates
+      ? Number(existing.serviceCharge ?? effectiveRates.serviceChargeRate)
+      : effectiveRates.serviceChargeRate;
+    const scAmount = Math.ceil((Number(existing.principalAmount || 0) * scRate) / 100);
+    const cleanBankCharge = recordOutflow
+      ? Math.round(Math.max(0, Number(bankCharge) || 0) * 100) / 100
+      : 0;
+    const serviceFeePaidUpfront = Boolean(options?.serviceFeePaidUpfront) && scAmount > 0;
+    const nextStatus = getNepaliCalendarDays(dueDate, new Date()) > 0 ? "OVERDUE" : "ACTIVE";
+
+    const updateDoc: Record<string, unknown> = {
+      $set: {
+        status: nextStatus,
+        verifiedById: new mongoose.Types.ObjectId(admin.id),
+        activatedAt: now,
+        dueDate,
+        interestRate: existing.useCustomRates ? existing.interestRate : effectiveRates.interestRate,
+        penaltyRate: existing.useCustomRates ? existing.penaltyRate : effectiveRates.penaltyRate,
+        serviceCharge: scRate,
+        serviceChargeAmount: scAmount,
+        ...(serviceFeePaidUpfront ? { serviceChargePaid: scAmount } : {}),
+        isOutflowRecorded: recordOutflow,
+        bankCharge: cleanBankCharge,
+      },
+    };
+
+    if (serviceFeePaidUpfront) {
+      updateDoc.$push = {
+        payments: {
+          date: now,
+          amount: scAmount,
+          type: "SERVICE_CHARGE",
+          remarks: recordOutflow
+            ? "Service Fee Paid Upfront on Disbursement"
+            : "Historic Upfront Service Fee (Included in Initial Opening Fund)",
+          verified: true,
+          excludeFromLedger: !recordOutflow,
+        },
+      };
+    }
 
     const updated = await Loan.findOneAndUpdate(
       { _id: loanId, status: { $in: ["APPROVED", "PENDING"] } },
-      {
-        $set: {
-          status: "ACTIVE",
-          verifiedById: new mongoose.Types.ObjectId(admin.id),
-          activatedAt: now,
-          dueDate,
-          isOutflowRecorded: recordOutflow,
-          bankCharge: Math.max(0, Number(bankCharge) || 0),
-        },
-      },
+      updateDoc,
       { new: true }
     );
 
@@ -560,9 +664,11 @@ export async function verifyLoan(
       });
     }
 
-    const bs = adToBs(now);
-    if (bs.monthName && bs.year) {
-      await reconcileFromMonth(organizationId, `${bs.monthName} ${bs.year}`).catch(console.error);
+    if (recordOutflow) {
+      const bs = adToBs(now);
+      if (bs.monthName && bs.year) {
+        await reconcileFromMonth(organizationId, `${bs.monthName} ${bs.year}`).catch(console.error);
+      }
     }
 
     // Non-blocking Loan Disbursed email to borrower (+ optional org broadcast)

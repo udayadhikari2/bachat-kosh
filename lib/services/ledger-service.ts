@@ -186,6 +186,7 @@ async function reconcileSingleMonth(
         {
           $match: {
             "payments.verified": true,
+            "payments.excludeFromLedger": { $ne: true },
             "payments.date": { $gte: startDate, $lte: endDate },
             "payments.type": { $ne: "ORGANIZATION" },
           },

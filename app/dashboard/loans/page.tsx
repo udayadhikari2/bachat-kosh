@@ -108,6 +108,8 @@ export default function LoansPage() {
   const [activateTarget, setActivateTarget] = useState<any | null>(null);
   const [activateBankCharge, setActivateBankCharge] = useState("0");
   const [activateOutflow, setActivateOutflow] = useState(true);
+  const [activateDate, setActivateDate] = useState<Date>(new Date());
+  const [activateServiceFeePaid, setActivateServiceFeePaid] = useState(false);
   const [undoTarget, setUndoTarget] = useState<any | null>(null);
   const [archiveTargetIds, setArchiveTargetIds] = useState<string[] | null>(null);
   const [archiveAllOpen, setArchiveAllOpen] = useState(false);
@@ -116,9 +118,10 @@ export default function LoansPage() {
   const [newMemberId, setNewMemberId] = useState("");
   const [newAmount, setNewAmount] = useState("");
   const [newReason, setNewReason] = useState("");
-  const [newDirectActive, setNewDirectActive] = useState(false);
+  const [newLoanMode, setNewLoanMode] = useState<"DIRECT" | "HISTORIC" | "QUEUE">("DIRECT");
   const [newActivatedDate, setNewActivatedDate] = useState<Date>(new Date());
   const [newBankCharge, setNewBankCharge] = useState("0");
+  const [newServiceFeePaid, setNewServiceFeePaid] = useState(false);
   const [creating, setCreating] = useState(false);
 
   // Smart Calculator state (uses real org config rates!)
@@ -128,7 +131,16 @@ export default function LoansPage() {
   const interestRate = health?.config?.interestRate ?? 12;
   const penaltyRate = health?.config?.penaltyRate ?? 20;
   const renewalPeriod = health?.config?.renewalPeriod ?? 180;
+  const serviceChargeRate = health?.config?.serviceChargeRate ?? 0.5;
   const renewalChargeRate = health?.config?.renewalChargeRate ?? 0.5;
+
+  const newPrincipalNum = Math.max(0, Number(newAmount) || 0);
+  const newEstimatedSc = Math.ceil((newPrincipalNum * serviceChargeRate) / 100);
+  const newBankFeeNum =
+    newLoanMode === "DIRECT" ? Math.max(0, Number(newBankCharge) || 0) : 0;
+  const newComputedDueDate = new Date(
+    newActivatedDate.getTime() + renewalPeriod * 24 * 60 * 60 * 1000
+  );
 
   const calcP = Math.max(0, Number(calcPrincipal) || 0);
   const calcD = Math.max(0, Number(calcDays) || 0);
@@ -145,23 +157,38 @@ export default function LoansPage() {
     }
     setCreating(true);
     try {
+      const isInstant = newLoanMode === "DIRECT" || newLoanMode === "HISTORIC";
+      const isHistoric = newLoanMode === "HISTORIC";
       const res = await createLoanRequest({
         userId: newMemberId,
         organizationId: orgId,
         principalAmount: Number(newAmount) || 0,
         reason: newReason,
-        activatedAt: newDirectActive ? newActivatedDate : undefined,
-        bankCharge: Number(newBankCharge) || 0,
+        activatedAt: isInstant ? newActivatedDate : undefined,
+        isHistoricLoan: isHistoric,
+        isOutflowRecorded: !isHistoric,
+        serviceFeePaidUpfront: isInstant ? newServiceFeePaid : false,
+        bankCharge: newLoanMode === "DIRECT" ? Number(newBankCharge) || 0 : 0,
       });
       if (!res.success) {
         toast.error(res.error || "Could not create loan");
         return;
       }
-      toast.success(newDirectActive ? "Loan created & activated." : "Loan request submitted.");
+      toast.success(
+        isHistoric
+          ? "Historic pre-opening loan recorded (Bank Ledger unchanged)."
+          : isInstant
+            ? "Loan disbursed & activated."
+            : "Loan application submitted to committee queue."
+      );
       setCreateOpen(false);
       setNewMemberId("");
       setNewAmount("");
       setNewReason("");
+      setNewBankCharge("0");
+      setNewServiceFeePaid(false);
+      setNewActivatedDate(new Date());
+      setNewLoanMode("DIRECT");
       invalidateFinance();
     } finally {
       setCreating(false);
@@ -184,13 +211,21 @@ export default function LoansPage() {
       activateTarget._id,
       user?.id,
       activateOutflow,
-      Number(activateBankCharge) || 0
+      activateOutflow ? Number(activateBankCharge) || 0 : 0,
+      {
+        activatedAt: activateDate,
+        serviceFeePaidUpfront: activateServiceFeePaid,
+      }
     );
     if (!res.success) {
       toast.error(res.error || "Activation failed");
       return;
     }
-    toast.success("Loan disbursed & activated.");
+    toast.success(
+      activateOutflow
+        ? "Loan disbursed & activated."
+        : "Historic loan activated (Bank Ledger outflow skipped)."
+    );
     setActivateTarget(null);
     invalidateFinance();
   };
@@ -561,6 +596,8 @@ export default function LoansPage() {
                             setActivateTarget(loan);
                             setActivateBankCharge("0");
                             setActivateOutflow(true);
+                            setActivateDate(new Date());
+                            setActivateServiceFeePaid(false);
                           }}
                           className="px-2.5 py-1 rounded-lg bg-emerald-600 text-white text-xs font-semibold cursor-pointer"
                         >
@@ -792,6 +829,8 @@ export default function LoansPage() {
                                 setActivateTarget(loan);
                                 setActivateBankCharge("0");
                                 setActivateOutflow(true);
+                                setActivateDate(new Date());
+                                setActivateServiceFeePaid(false);
                               }}
                               className="px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold cursor-pointer"
                             >
@@ -905,10 +944,15 @@ export default function LoansPage() {
       )}
 
       {/* New Loan Modal */}
-      <AppModal open={createOpen} onClose={() => setCreateOpen(false)} title="Create Loan Request">
+      <AppModal
+        open={createOpen}
+        onClose={() => setCreateOpen(false)}
+        title="Record / Create Cooperative Loan"
+        maxWidth="max-w-xl"
+      >
         <form onSubmit={handleCreateLoan} className="space-y-4">
           <div>
-            <label className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">
+            <label className="block text-sm font-semibold text-slate-700 dark:text-slate-300 mb-1">
               Borrower Member
             </label>
             <MemberSearchPicker
@@ -917,63 +961,196 @@ export default function LoansPage() {
               onSelect={(m) => setNewMemberId(m?._id || "")}
             />
           </div>
-          <div>
-            <label className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">
-              Principal Amount (Rs.)
-            </label>
-            <input
-              type="number"
-              min="1"
-              required
-              value={newAmount}
-              onChange={(e) => setNewAmount(e.target.value)}
-              className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm tabular-nums"
-            />
-          </div>
-          <div>
-            <label className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">
-              Purpose / Reason
-            </label>
-            <textarea
-              rows={2}
-              required
-              minLength={3}
-              value={newReason}
-              onChange={(e) => setNewReason(e.target.value)}
-              className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
-            />
-          </div>
-          <label className="flex items-center gap-2 text-sm cursor-pointer">
-            <input
-              type="checkbox"
-              checked={newDirectActive}
-              onChange={(e) => setNewDirectActive(e.target.checked)}
-              className="rounded border-slate-300 text-emerald-600"
-            />
-            <span>Direct disbursement (skip committee queue)</span>
-          </label>
-          {newDirectActive && (
-            <div className="grid grid-cols-2 gap-3">
-              <NepaliDatePicker
-                label="Activation Date (BS)"
-                value={newActivatedDate}
-                onChange={setNewActivatedDate}
-                disableFuture
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="block text-sm font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                Principal Amount (Rs.)
+              </label>
+              <input
+                type="number"
+                min="1"
+                required
+                value={newAmount}
+                onChange={(e) => setNewAmount(e.target.value)}
+                placeholder="e.g. 100000"
+                className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm tabular-nums"
               />
-              <div>
-                <label className="block text-sm font-medium text-slate-700 dark:text-slate-300 mb-1">
-                  Bank Transfer Fee (Rs.)
-                </label>
-                <input
-                  type="number"
-                  min="0"
-                  value={newBankCharge}
-                  onChange={(e) => setNewBankCharge(e.target.value)}
-                  className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm tabular-nums"
-                />
-              </div>
+            </div>
+            <div>
+              <label className="block text-sm font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                Purpose / Reason
+              </label>
+              <input
+                type="text"
+                required
+                minLength={3}
+                value={newReason}
+                onChange={(e) => setNewReason(e.target.value)}
+                placeholder="e.g. Home / Business / Personal"
+                className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
+              />
+            </div>
+          </div>
+
+          {/* 3-Mode Loan Recording Selector */}
+          <div>
+            <label className="block text-xs font-bold uppercase tracking-wider text-slate-500 mb-1.5">
+              Loan Entry Mode
+            </label>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              {(
+                [
+                  ["DIRECT", "Active Disbursement", "Deducts from Bank Ledger"],
+                  ["HISTORIC", "Historic (Opening Fund)", "Already deducted at opening"],
+                  ["QUEUE", "Committee Queue", "Needs 2 approvals first"],
+                ] as const
+              ).map(([mode, title, sub]) => (
+                <button
+                  key={mode}
+                  type="button"
+                  onClick={() => setNewLoanMode(mode)}
+                  className={`p-2.5 rounded-xl border text-left transition-all cursor-pointer ${
+                    newLoanMode === mode
+                      ? mode === "HISTORIC"
+                        ? "border-amber-500 bg-amber-50/70 dark:bg-amber-500/15 ring-1 ring-amber-500/30"
+                        : "border-emerald-500 bg-emerald-50/70 dark:bg-emerald-500/15 ring-1 ring-emerald-500/30"
+                      : "border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-950"
+                  }`}
+                >
+                  <p className="text-xs font-bold text-slate-900 dark:text-white">{title}</p>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">{sub}</p>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {newLoanMode === "HISTORIC" && (
+            <div className="p-3 rounded-xl border border-amber-200 dark:border-amber-500/30 bg-amber-50/70 dark:bg-amber-500/10 text-xs text-amber-900 dark:text-amber-200 leading-relaxed">
+              <strong>Historic Pre-Opening Loan:</strong> This loan principal was already deducted
+              before/during initial fund setup. Recording it here will{" "}
+              <strong>NOT deduct from the Bank Ledger again</strong>, while still tracking daily
+              interest, renewal countdown, and all future repayments normally.
             </div>
           )}
+
+          {(newLoanMode === "DIRECT" || newLoanMode === "HISTORIC") && (
+            <div className="space-y-3.5 pt-1">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <NepaliDatePicker
+                  label="Loan Taken / Disbursement Date (BS ⇄ AD)"
+                  value={newActivatedDate}
+                  onChange={setNewActivatedDate}
+                  disableFuture
+                />
+
+                {newLoanMode === "DIRECT" ? (
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                      Bank Transfer Fee (Rs.) — Org Expense
+                    </label>
+                    <input
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      value={newBankCharge}
+                      onChange={(e) => setNewBankCharge(e.target.value)}
+                      placeholder="0.00 (e.g. 10 or 11.30)"
+                      className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm tabular-nums"
+                    />
+                    <p className="text-[11px] text-slate-500 mt-1">
+                      Deducted from Organization Bank Ledger as bank charge.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs text-slate-500 flex items-center">
+                    Bank transfer fee is skipped for historic opening-fund loans.
+                  </div>
+                )}
+              </div>
+
+              {/* Service Fee Upfront vs Repayment Selector */}
+              <div className="space-y-1.5">
+                <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300">
+                  Service Fee ({serviceChargeRate}% = {formatRs(newEstimatedSc)})
+                </label>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setNewServiceFeePaid(false)}
+                    className={`p-2.5 rounded-xl border text-left text-xs cursor-pointer ${
+                      !newServiceFeePaid
+                        ? "border-indigo-500 bg-indigo-50/70 dark:bg-indigo-500/15 font-semibold"
+                        : "border-slate-200 dark:border-slate-800"
+                    }`}
+                  >
+                    <p className="text-slate-900 dark:text-white font-bold">Pay During Repayment</p>
+                    <p className="text-[11px] text-slate-500">Keep due on loan balance</p>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setNewServiceFeePaid(true)}
+                    className={`p-2.5 rounded-xl border text-left text-xs cursor-pointer ${
+                      newServiceFeePaid
+                        ? "border-emerald-500 bg-emerald-50/70 dark:bg-emerald-500/15 font-semibold"
+                        : "border-slate-200 dark:border-slate-800"
+                    }`}
+                  >
+                    <p className="text-slate-900 dark:text-white font-bold">Already Paid Upfront</p>
+                    <p className="text-[11px] text-slate-500">
+                      Mark {formatRs(newEstimatedSc)} paid on disbursement
+                    </p>
+                  </button>
+                </div>
+              </div>
+
+              {/* Live Accounting Preview */}
+              {newPrincipalNum > 0 && (
+                <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200 dark:border-slate-800 space-y-1.5 text-xs">
+                  <div className="flex justify-between">
+                    <span className="text-slate-500">Due Date ({renewalPeriod}d term)</span>
+                    <strong className="text-slate-900 dark:text-white">
+                      {formatNepaliDate(newComputedDueDate)}
+                    </strong>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-500">Service Fee ({serviceChargeRate}%)</span>
+                    <strong
+                      className={
+                        newServiceFeePaid
+                          ? "text-emerald-600 dark:text-emerald-400"
+                          : "text-amber-600 dark:text-amber-400"
+                      }
+                    >
+                      {formatRs(newEstimatedSc)} ({newServiceFeePaid ? "Paid Upfront" : "Due at Repayment"})
+                    </strong>
+                  </div>
+                  {newLoanMode === "DIRECT" && newBankFeeNum > 0 && (
+                    <div className="flex justify-between">
+                      <span className="text-slate-500">Bank Transfer Fee (Org Deducted)</span>
+                      <strong className="text-rose-600 tabular-nums">
+                        - {formatRs(newBankFeeNum, { alwaysDecimals: true })}
+                      </strong>
+                    </div>
+                  )}
+                  <div className="flex justify-between pt-1.5 border-t border-slate-200 dark:border-slate-800">
+                    <span className="font-semibold text-slate-700 dark:text-slate-200">
+                      Net Bank Ledger Impact
+                    </span>
+                    <strong className="tabular-nums text-slate-900 dark:text-white">
+                      {newLoanMode === "HISTORIC"
+                        ? "Rs. 0 (Historic Pre-Opening)"
+                        : `- ${formatRs(
+                            newPrincipalNum + newBankFeeNum - (newServiceFeePaid ? newEstimatedSc : 0),
+                            { alwaysDecimals: newBankFeeNum % 1 !== 0 }
+                          )}`}
+                    </strong>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
           <div className="flex justify-end gap-2 pt-2">
             <button
               type="button"
@@ -988,7 +1165,11 @@ export default function LoansPage() {
               className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold cursor-pointer disabled:opacity-50"
             >
               {creating && <Loader2 className="w-4 h-4 animate-spin" />}
-              Submit Loan
+              {newLoanMode === "HISTORIC"
+                ? "Save Historic Loan"
+                : newLoanMode === "DIRECT"
+                  ? "Disburse & Activate Loan"
+                  : "Submit to Committee"}
             </button>
           </div>
         </form>
@@ -999,32 +1180,89 @@ export default function LoansPage() {
         open={Boolean(activateTarget)}
         onClose={() => setActivateTarget(null)}
         title="Disburse & Activate Loan"
-        maxWidth="max-w-md"
+        maxWidth="max-w-lg"
       >
         <div className="space-y-4">
-          <p className="text-sm text-slate-600 dark:text-slate-400">
-            Activate loan of <strong>{formatRs(activateTarget?.principalAmount)}</strong> for{" "}
-            <strong>{activateTarget?.userId?.name}</strong>?
-          </p>
-          <div>
-            <label className="block text-sm font-medium mb-1">Bank Transfer Charge (Rs.)</label>
-            <input
-              type="number"
-              min="0"
-              value={activateBankCharge}
-              onChange={(e) => setActivateBankCharge(e.target.value)}
-              className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm tabular-nums"
+          {activateTarget && (
+            <div className="flex items-center gap-3 p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+              <MemberAvatar
+                src={activateTarget.userId?.profileImage}
+                name={activateTarget.userId?.name}
+                accountNumber={activateTarget.userId?.accountNumber}
+                size="md"
+              />
+              <div className="min-w-0">
+                <p className="text-sm font-bold text-slate-900 dark:text-white truncate">
+                  {activateTarget.userId?.name}
+                </p>
+                <p className="text-xs text-slate-500">
+                  #{activateTarget.userId?.accountNumber || "N/A"} • Principal{" "}
+                  <strong className="text-slate-900 dark:text-white">
+                    {formatRs(activateTarget.principalAmount)}
+                  </strong>
+                </p>
+              </div>
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <NepaliDatePicker
+              label="Actual Loan Taken Date (BS ⇄ AD)"
+              value={activateDate}
+              onChange={setActivateDate}
+              disableFuture
             />
+            <div>
+              <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                Bank Transfer Fee (Rs.) — Org Expense
+              </label>
+              <input
+                type="number"
+                min="0"
+                step="0.01"
+                disabled={!activateOutflow}
+                value={activateOutflow ? activateBankCharge : "0"}
+                onChange={(e) => setActivateBankCharge(e.target.value)}
+                className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm tabular-nums disabled:opacity-50"
+              />
+            </div>
           </div>
-          <label className="flex items-center gap-2 text-sm cursor-pointer">
+
+          <label className="flex items-start gap-2.5 p-3 rounded-xl border border-slate-200 dark:border-slate-800 text-xs cursor-pointer">
+            <input
+              type="checkbox"
+              checked={activateServiceFeePaid}
+              onChange={(e) => setActivateServiceFeePaid(e.target.checked)}
+              className="rounded border-slate-300 text-emerald-600 mt-0.5"
+            />
+            <span>
+              <strong className="block text-slate-900 dark:text-white">
+                Service Fee Paid Upfront (
+                {formatRs(
+                  Math.ceil(((Number(activateTarget?.principalAmount) || 0) * serviceChargeRate) / 100)
+                )}
+                )
+              </strong>
+              Leave unchecked if the member will pay the service fee during loan repayment.
+            </span>
+          </label>
+
+          <label className="flex items-start gap-2.5 p-3 rounded-xl border border-slate-200 dark:border-slate-800 text-xs cursor-pointer">
             <input
               type="checkbox"
               checked={activateOutflow}
               onChange={(e) => setActivateOutflow(e.target.checked)}
-              className="rounded border-slate-300 text-emerald-600"
+              className="rounded border-slate-300 text-emerald-600 mt-0.5"
             />
-            <span>Record disbursement outflow in Bank Ledger</span>
+            <span>
+              <strong className="block text-slate-900 dark:text-white">
+                Record disbursement outflow in Bank Ledger
+              </strong>
+              Uncheck only if this is a historic pre-opening loan already deducted in initial fund
+              setup.
+            </span>
           </label>
+
           <div className="flex justify-end gap-2 pt-2">
             <button
               type="button"

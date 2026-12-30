@@ -6,6 +6,7 @@ import { Search, Check, X } from "lucide-react";
 export interface MemberOption {
   _id: string;
   name: string;
+  nickname?: string;
   accountNumber?: string;
   profileImage?: string;
   advanceBalance?: number;
@@ -39,6 +40,7 @@ export function MemberSearchPicker({
       .filter(
         (m) =>
           m.name?.toLowerCase().includes(q) ||
+          m.nickname?.toLowerCase().includes(q) ||
           m.accountNumber?.toLowerCase().includes(q)
       )
       .slice(0, 30);
@@ -109,7 +111,7 @@ export function MemberSearchPicker({
       )}
 
       {open && !selected && (
-        <div className="absolute z-40 left-0 right-0 mt-1.5 max-h-60 overflow-y-auto rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-xl py-1">
+        <div className="absolute z-40 left-0 right-0 mt-1.5 max-h-64 overflow-y-auto rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-xl py-1">
           {filtered.length === 0 ? (
             <p className="px-4 py-3 text-xs text-slate-500">No matching members found.</p>
           ) : (
@@ -123,15 +125,34 @@ export function MemberSearchPicker({
                   setOpen(false);
                   setQuery("");
                 }}
-                className="w-full flex items-center justify-between gap-2 px-3.5 py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                className="w-full flex items-center justify-between gap-2.5 px-3.5 py-2 text-left hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
               >
-                <div className="min-w-0">
-                  <p className="text-sm font-medium text-slate-900 dark:text-white truncate">
-                    {m.name}
-                  </p>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">
-                    #{m.accountNumber || "N/A"}
-                  </p>
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="w-8 h-8 rounded-full bg-emerald-100 dark:bg-emerald-500/20 text-emerald-700 dark:text-emerald-300 text-xs font-bold flex items-center justify-center shrink-0 overflow-hidden border border-emerald-200/70 dark:border-emerald-500/30">
+                    {m.profileImage ? (
+                      // eslint-disable-next-line @next/next/no-img-element
+                      <img
+                        src={m.profileImage}
+                        alt={m.name}
+                        className="w-full h-full object-cover"
+                      />
+                    ) : (
+                      (m.name || "?").charAt(0).toUpperCase()
+                    )}
+                  </div>
+                  <div className="min-w-0">
+                    <p className="text-sm font-semibold text-slate-900 dark:text-white truncate">
+                      {m.name}
+                      {m.nickname ? (
+                        <span className="ml-1 text-xs font-normal text-slate-400">
+                          ({m.nickname})
+                        </span>
+                      ) : null}
+                    </p>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      #{m.accountNumber || "N/A"}
+                    </p>
+                  </div>
                 </div>
                 {m._id === selectedId && <Check className="w-4 h-4 text-emerald-600 shrink-0" />}
               </button>
