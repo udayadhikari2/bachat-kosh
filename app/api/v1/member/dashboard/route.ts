@@ -17,7 +17,7 @@ export async function GET(req: NextRequest) {
             await connectDB();
             return Organization.findById(actor.organizationId)
               .select(
-                "name bankDetails bankQr config rateHistory financials.initialOpeningMonth financials.initialOpeningYear"
+                "name bankDetails bankQr config rateHistory financials.initialOpeningMonth financials.initialOpeningYear financials.initialOpeningBalance financials.isFrameworkLocked"
               )
               .lean();
           })()

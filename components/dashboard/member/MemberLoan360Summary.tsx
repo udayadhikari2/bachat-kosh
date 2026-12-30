@@ -19,6 +19,7 @@ import { StatusBadge, formatRs } from "@/components/ui/Primitives";
 import { LoanRenewalCountdown } from "@/components/ui/LoanRenewalCountdown";
 import { ProofViewerModal } from "@/components/ui/ProofViewerModal";
 import { formatNepaliDate } from "@/lib/domain/nepali-date";
+import { resolveEffectiveRates } from "@/lib/domain/loan-math";
 
 type Loan360Tab = "summary" | "payments" | "interest" | "renewals" | "history";
 
@@ -26,6 +27,7 @@ export default function MemberLoan360Summary({
   loan,
   stats,
   allLoans = [],
+  organization,
   onOpenLoan360,
   onPayClick,
   showManageLink = true,
@@ -33,6 +35,7 @@ export default function MemberLoan360Summary({
   loan: any;
   stats: any;
   allLoans?: any[];
+  organization?: any;
   onOpenLoan360: (loanId: string) => void;
   onPayClick?: (loan: any) => void;
   showManageLink?: boolean;
@@ -45,6 +48,28 @@ export default function MemberLoan360Summary({
   const interestSegments: any[] = stats?.interestSegments || [];
   const renewalHistory: any[] = loan?.renewalHistory || [];
   const otherLoans = allLoans.filter((l: any) => l._id !== loan?._id);
+
+  const liveOrgRates = resolveEffectiveRates(
+    new Date(),
+    organization?.rateHistory || [],
+    organization?.config || {}
+  );
+  const interestRatePct = stats?.effectiveInterestRate ?? loan?.interestRate ?? liveOrgRates.interestRate;
+  const penaltyRatePct = stats?.effectivePenaltyRate ?? loan?.penaltyRate ?? liveOrgRates.penaltyRate;
+  const serviceChargeRatePct =
+    loan?.serviceCharge !== undefined && loan?.serviceCharge !== null
+      ? Number(loan.serviceCharge)
+      : liveOrgRates.serviceChargeRate;
+  const renewalRatePct = liveOrgRates.renewalChargeRate;
+  const estRenewalFee = Math.ceil(
+    ((stats?.principalOutstanding || 0) * renewalRatePct) / 100
+  );
+  const amountToRenewToday =
+    (stats?.unpaidBaseInterest || 0) +
+    (stats?.unpaidPenaltyInterest || 0) +
+    (stats?.unpaidSC || 0) +
+    (stats?.unpaidRenewal || 0) +
+    estRenewalFee;
 
   const verifiedTotal = payments
     .filter((p: any) => p.verified)
@@ -153,6 +178,51 @@ export default function MemberLoan360Summary({
       {/* TAB 1: SUMMARY */}
       {tab === "summary" && (
         <div className="space-y-3.5">
+          {/* Loan Rate & Fee Terms Pill Strip */}
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-[11px]">
+            <div className="px-2.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200/80 dark:border-slate-800">
+              <span className="text-slate-500 block">Interest Rate</span>
+              <strong className="text-slate-900 dark:text-white tabular-nums">
+                {interestRatePct}% p.a.
+              </strong>
+            </div>
+            <div className="px-2.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200/80 dark:border-slate-800">
+              <span className="text-slate-500 block">Overdue Penalty</span>
+              <strong className="text-rose-600 dark:text-rose-400 tabular-nums">
+                {penaltyRatePct}% p.a.
+              </strong>
+            </div>
+            <div className="px-2.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200/80 dark:border-slate-800">
+              <span className="text-slate-500 block">Service Charge</span>
+              <strong className="text-slate-900 dark:text-white tabular-nums">
+                {serviceChargeRatePct}%{" "}
+                <span
+                  className={
+                    stats.isServiceChargePaid
+                      ? "text-emerald-600 dark:text-emerald-400 font-semibold"
+                      : "text-amber-600 dark:text-amber-400 font-semibold"
+                  }
+                >
+                  ({stats.isServiceChargePaid ? "Paid" : `Due ${formatRs(stats.unpaidSC)}`})
+                </span>
+              </strong>
+            </div>
+            <div className="px-2.5 py-2 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200/80 dark:border-slate-800">
+              <span className="text-slate-500 block">Renewal Fee Rate</span>
+              <strong className="text-indigo-600 dark:text-indigo-400 tabular-nums">
+                {renewalRatePct}% ({formatRs(estRenewalFee)})
+              </strong>
+            </div>
+            <div className="col-span-2 sm:col-span-1 px-2.5 py-2 rounded-xl bg-indigo-50/60 dark:bg-indigo-500/10 border border-indigo-200/70 dark:border-indigo-500/30">
+              <span className="text-indigo-700 dark:text-indigo-300 block">Cycle Duration</span>
+              <strong className="text-indigo-900 dark:text-indigo-100 tabular-nums">
+                {stats.daysSinceLastRenewal !== null && stats.daysSinceLastRenewal !== undefined
+                  ? `${stats.daysSinceLastRenewal}d since renewal`
+                  : `${stats.daysSinceActivation ?? stats.totalDays}d active`}
+              </strong>
+            </div>
+          </div>
+
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
             <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
               <p className="text-[11px] text-slate-500">Principal Left</p>
@@ -173,17 +243,17 @@ export default function MemberLoan360Summary({
               </p>
             </div>
             <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-              <p className="text-[11px] text-slate-500">Penalty &amp; Fees</p>
-              <p className="text-sm sm:text-base font-bold tabular-nums mt-0.5 text-rose-600 dark:text-rose-400">
-                {formatRs(stats.unpaidPenaltyInterest + stats.unpaidSC + stats.unpaidRenewal)}
+              <p className="text-[11px] text-slate-500">Renew Today ({renewalRatePct}%)</p>
+              <p className="text-sm sm:text-base font-bold tabular-nums mt-0.5 text-indigo-600 dark:text-indigo-400">
+                {formatRs(amountToRenewToday)}
               </p>
               <p className="text-[10px] text-slate-500">
-                SC: {formatRs(stats.unpaidSC)} • Ren: {formatRs(stats.unpaidRenewal)}
+                Int + Pen + SC + {formatRs(estRenewalFee)} fee
               </p>
             </div>
             <div className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-500/10 border border-emerald-200 dark:border-emerald-500/30">
               <p className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
-                Payoff Today
+                Full Payoff Today
               </p>
               <p className="text-sm sm:text-base font-extrabold tabular-nums mt-0.5 text-emerald-800 dark:text-emerald-200">
                 {formatRs(stats.outstandingAmount)}

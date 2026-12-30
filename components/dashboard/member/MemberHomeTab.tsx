@@ -57,12 +57,18 @@ export default function MemberHomeTab({
       )
       .map((t: any) => t.month);
 
+    const excludeBaselineMonth = Boolean(
+      organization?.financials?.isFrameworkLocked ||
+        Number(organization?.financials?.initialOpeningBalance || 0) > 0
+    );
+
     return getUnpaidNepaliMonths(
       organization?.financials?.initialOpeningMonth,
       organization?.financials?.initialOpeningYear,
       paidOrPending,
       currentMonthStr,
-      user?.joinedMonth
+      user?.joinedMonth,
+      { excludeBaselineMonth }
     );
   }, [timeline, organization, currentMonthStr, user?.joinedMonth]);
 
@@ -232,6 +238,7 @@ export default function MemberHomeTab({
           loan={activeLoan}
           stats={activeLoanStats}
           allLoans={loans}
+          organization={organization}
           onOpenLoan360={(id) => setLoan360Id(id)}
         />
       ) : loans.length > 0 ? (

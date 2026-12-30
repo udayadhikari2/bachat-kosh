@@ -62,13 +62,19 @@ export default function MemberLoansTab({
   const [viewProofUrl, setViewProofUrl] = useState<string | null>(null);
   const [cancelingId, setCancelingId] = useState<string | null>(null);
 
-  const activeRenewalRate = useMemo(
-    () =>
-      resolveEffectiveRates(new Date(), rateHistory, {
-        renewalChargeRate: organization?.config?.renewalChargeRate ?? 0.5,
-      }).renewalChargeRate,
-    [rateHistory, organization?.config?.renewalChargeRate]
+  const liveRates = useMemo(
+    () => resolveEffectiveRates(new Date(), rateHistory, organization?.config || {}),
+    [rateHistory, organization?.config]
   );
+  const activeInterestRate = liveRates.interestRate;
+  const activePenaltyRate = liveRates.penaltyRate;
+  const activeServiceChargeRate = liveRates.serviceChargeRate;
+  const activeRenewalRate = liveRates.renewalChargeRate;
+
+  const applyPrincipalNum = Math.max(0, Number(applyAmount) || 0);
+  const applyEstServiceCharge = Math.ceil((applyPrincipalNum * activeServiceChargeRate) / 100);
+  const applyEstRenewalFee = Math.ceil((applyPrincipalNum * activeRenewalRate) / 100);
+  const applyEstMonthlyInterest = Math.ceil((applyPrincipalNum * activeInterestRate * 30) / 36500);
 
   const enrichedLoans = useMemo(
     () =>
@@ -255,9 +261,7 @@ export default function MemberLoansTab({
         <div>
           <h1 className="text-xl font-extrabold text-slate-900 dark:text-white">My Loans</h1>
           <p className="text-xs text-slate-500">
-            Policy: {organization?.config?.interestRate ?? 12}% annual interest •{" "}
-            {organization?.config?.penaltyRate ?? 20}% overdue penalty after {renewalPeriod} days •
-            Renewal fee: {activeRenewalRate}%
+            Live cooperative loan terms, renewal countdown, and full repayment history
           </p>
         </div>
         <button
@@ -268,6 +272,46 @@ export default function MemberLoansTab({
           <Plus className="w-4 h-4" />
           Apply for Loan
         </button>
+      </div>
+
+      {/* Clear Cooperative Loan Rate & Fee Policy Cards */}
+      <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5">
+        <div className="p-3 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xs">
+          <p className="text-[11px] font-medium text-slate-500">Base Interest Rate</p>
+          <p className="text-base font-extrabold text-slate-900 dark:text-white tabular-nums mt-0.5">
+            {activeInterestRate}% <span className="text-xs font-normal text-slate-400">p.a.</span>
+          </p>
+        </div>
+        <div className="p-3 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xs">
+          <p className="text-[11px] font-medium text-slate-500">Overdue Penalty</p>
+          <p className="text-base font-extrabold text-rose-600 dark:text-rose-400 tabular-nums mt-0.5">
+            {activePenaltyRate}% <span className="text-xs font-normal text-slate-400">p.a.</span>
+          </p>
+        </div>
+        <div className="p-3 rounded-2xl border border-emerald-200/80 dark:border-emerald-500/30 bg-emerald-50/40 dark:bg-emerald-500/10 shadow-2xs">
+          <p className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+            Service Charge Rate
+          </p>
+          <p className="text-base font-extrabold text-emerald-800 dark:text-emerald-200 tabular-nums mt-0.5">
+            {activeServiceChargeRate}%{" "}
+            <span className="text-[11px] font-normal opacity-80">on loan</span>
+          </p>
+        </div>
+        <div className="p-3 rounded-2xl border border-indigo-200/80 dark:border-indigo-500/30 bg-indigo-50/40 dark:bg-indigo-500/10 shadow-2xs">
+          <p className="text-[11px] font-semibold text-indigo-700 dark:text-indigo-300">
+            Renewal Fee Rate
+          </p>
+          <p className="text-base font-extrabold text-indigo-800 dark:text-indigo-200 tabular-nums mt-0.5">
+            {activeRenewalRate}%{" "}
+            <span className="text-[11px] font-normal opacity-80">per renewal</span>
+          </p>
+        </div>
+        <div className="col-span-2 sm:col-span-1 p-3 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 shadow-2xs">
+          <p className="text-[11px] font-medium text-slate-500">Loan Term / Cycle</p>
+          <p className="text-base font-extrabold text-slate-900 dark:text-white tabular-nums mt-0.5">
+            {renewalPeriod} <span className="text-xs font-normal text-slate-400">days</span>
+          </p>
+        </div>
       </div>
 
       {/* Active Loans with Live Renewal Countdown & Inline Full 360° History */}
@@ -282,6 +326,7 @@ export default function MemberLoansTab({
                   loan={loan}
                   stats={st}
                   allLoans={enrichedLoans}
+                  organization={organization}
                   onOpenLoan360={(id) => setLoan360Id(id)}
                   onPayClick={(l) => openRepayModal(l)}
                   showManageLink={false}
@@ -371,6 +416,9 @@ export default function MemberLoansTab({
                   </p>
                   <p className="text-xs text-slate-500 mt-0.5">
                     Requested {formatNepaliDate(l.createdAt)}
+                    {l.interestRate !== undefined ? ` • Interest ${l.interestRate}%` : ""}
+                    {l.serviceCharge !== undefined ? ` • Service Fee ${l.serviceCharge}%` : ""}
+                    {l.completedAt ? ` • Settled ${formatNepaliDate(l.completedAt)}` : ""}
                     {l.status === "PENDING"
                       ? ` • Approvals: ${l.approvedByIds?.length || 0}/2`
                       : ""}
@@ -417,6 +465,43 @@ export default function MemberLoansTab({
               placeholder="Explain the purpose of this loan..."
               className="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-sm"
             />
+          </div>
+
+          {/* Live Cooperative Loan Terms & Fee Estimate */}
+          <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-1.5 text-xs">
+            <p className="font-bold text-slate-800 dark:text-slate-100">
+              Applicable Loan Rates &amp; Fee Estimate
+            </p>
+            <div className="flex justify-between">
+              <span className="text-slate-500">Interest Rate ({activeInterestRate}% p.a.)</span>
+              <strong className="tabular-nums text-slate-900 dark:text-white">
+                {applyPrincipalNum > 0
+                  ? `~${formatRs(applyEstMonthlyInterest)} / 30d`
+                  : `${activeInterestRate}% p.a.`}
+              </strong>
+            </div>
+            <div className="flex justify-between">
+              <span className="text-slate-500">
+                Service Charge ({activeServiceChargeRate}%)
+              </span>
+              <strong className="tabular-nums text-emerald-700 dark:text-emerald-300">
+                {applyPrincipalNum > 0 ? formatRs(applyEstServiceCharge) : `${activeServiceChargeRate}%`}
+              </strong>
+            </div>
+            <div className="flex justify-between">
+              <span className="text-slate-500">
+                Renewal Fee ({activeRenewalRate}% after {renewalPeriod}d)
+              </span>
+              <strong className="tabular-nums text-indigo-700 dark:text-indigo-300">
+                {applyPrincipalNum > 0 ? formatRs(applyEstRenewalFee) : `${activeRenewalRate}%`}
+              </strong>
+            </div>
+            <div className="flex justify-between">
+              <span className="text-slate-500">Overdue Penalty Rate</span>
+              <strong className="tabular-nums text-rose-600 dark:text-rose-400">
+                {activePenaltyRate}% p.a. (after {renewalPeriod}d)
+              </strong>
+            </div>
           </div>
           <div className="flex justify-end gap-2 pt-2">
             <button
